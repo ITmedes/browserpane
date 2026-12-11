@@ -7,9 +7,12 @@ class ComposeBuildCommand {
   static arguments(values) {
     const options = [];
     const services = [];
+    const buildOptions = [];
     for (let index = 0; index < values.length; index += 1) {
       const value = values[index];
-      if (value === '--file' || value === '--profile') {
+      if (value === '--with-dependencies') {
+        buildOptions.push(value);
+      } else if (value === '--file' || value === '--profile') {
         const argument = values[++index];
         if (!argument || argument.startsWith('-')) throw new Error(`${value} requires a value`);
         options.push(value, argument);
@@ -20,7 +23,7 @@ class ComposeBuildCommand {
       }
     }
     if (!services.length) throw new Error('Specify at least one Compose service to build');
-    return [...options, 'build', '--with-dependencies', ...services];
+    return [...options, 'build', ...buildOptions, ...services];
   }
 
   static run(args, signal) {

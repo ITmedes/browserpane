@@ -56,6 +56,6 @@ test('gateway compose wrapper rejects unknown options', () => {
 
 test('gateway wrapper completes retryable image construction before non-retryable startup', () => {
   const source = fs.readFileSync(wrapper, 'utf8');
-  assert.match(source, /build-compose-images\.mjs" --file "\$COMPOSE_FILE" host gateway mcp-bridge web\ncompose up -d --no-build/);
+  assert.match(source, /build-compose-images\.mjs" --file "\$COMPOSE_FILE" --with-dependencies host gateway mcp-bridge web\ncompose up -d --no-build/);
   assert.doesNotMatch(source, /compose up .*--build/);
 });
