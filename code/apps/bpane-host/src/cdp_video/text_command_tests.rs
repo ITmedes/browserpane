@@ -35,11 +35,8 @@ async fn insert_text(reply: PeerReply) -> (bool, bool, Value) {
         }
         // A slow peer is still connected. A second command would be a retry
         // of text that may already have been inserted.
-        while let Some(message) = ws.next().await {
-            if message.unwrap().is_close() {
-                break;
-            }
-            panic!("unexpected extra command");
+        if let Some(message) = ws.next().await {
+            assert!(message.unwrap().is_close(), "unexpected extra command");
         }
         request
     });
@@ -108,12 +105,8 @@ async fn text_that_was_never_written_falls_back() {
     let peer = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        while let Some(message) = ws.next().await {
-            match message {
-                Ok(message) if message.is_close() => break,
-                Ok(_) => panic!("no command may reach the peer"),
-                Err(_) => break,
-            }
+        if let Some(Ok(message)) = ws.next().await {
+            assert!(message.is_close(), "no command may reach the peer");
         }
     });
     let (mut ws, _) = connect_async(format!("ws://{address}")).await.unwrap();

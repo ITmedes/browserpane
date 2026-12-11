@@ -42,11 +42,8 @@ async fn exchange(late: bool, empty: bool) -> (Option<PageHintState>, u64) {
         .await
         .unwrap();
         // A third request is a bug: retry is strictly bounded.
-        while let Some(message) = ws.next().await {
-            if message.unwrap().is_close() {
-                break;
-            }
-            panic!("unexpected extra probe");
+        if let Some(message) = ws.next().await {
+            assert!(message.unwrap().is_close(), "unexpected extra probe");
         }
     });
     let (mut ws, _) = connect_async(format!("ws://{address}")).await.unwrap();

@@ -44,3 +44,11 @@ work does not implement or close the immutable image-bundle roadmap issue #285.
   contracts pass. New retry tests are registered in the fast validation catalog.
 - Rust formatting, repository document/link policy, and production security
   baseline pass. Hosted full Compose evidence will be attached to the PR head.
+- Hosted validation exposed three `clippy::never_loop` errors in imported CDP
+  test peers. Replace their single-message loops with equivalent assertions;
+  all 63 selected CDP tests and full-workspace Clippy pass on Rust 1.93.1.
+- Build retries also require the terminal BuildKit failure to name the package
+  download step. Earlier network diagnostics cannot retry a later compile error.
+- The dependency-safety job still reports locked-dependency advisories and an
+  expired RSA exception. This correction does not change advisory policy or
+  approve exceptions; dependency remediation is separate from the Compose fixes.

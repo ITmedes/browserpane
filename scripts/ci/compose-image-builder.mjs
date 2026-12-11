@@ -23,8 +23,15 @@ export class ComposeImageBuilder {
   }
 
   #isTransientDownload(tail) {
-    // Match package-manager diagnostics, not generic timeouts or failed tests.
-    return /npm (?:ERR!|error) code (?:ETIMEDOUT|ECONNRESET|EAI_AGAIN)\b/.test(tail)
-      || /(?:E: )?Failed to fetch [^\n]+(?:File has unexpected size|Hash Sum mismatch|404\s+Not Found|Connection timed out|Temporary failure resolving)/i.test(tail);
+    // Require BuildKit's terminal failed step as well as a download diagnostic.
+    // An earlier download warning must not turn a later compile error into a retry.
+    const terminal = [...tail.matchAll(/failed to solve: process "([^"\n]+)" did not complete successfully: exit code: \d+/g)].at(-1);
+    if (!terminal) return false;
+    const command = terminal[1];
+    const npmDownload = /\bnpm ci\b/.test(command) && !/\bnpm run\b/.test(command)
+      && /npm (?:ERR!|error) code (?:ETIMEDOUT|ECONNRESET|EAI_AGAIN)\b/.test(tail);
+    const aptDownload = /\bapt-get (?:update|install)\b/.test(command)
+      && /(?:E: )?Failed to fetch [^\n]+(?:File has unexpected size|Hash Sum mismatch|404\s+Not Found|Connection timed out|Temporary failure resolving)/i.test(tail);
+    return npmDownload || aptDownload;
   }
 }

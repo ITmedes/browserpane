@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { ComposeImageBuilder } from './compose-image-builder.mjs';
 
 const success = { code: 0, signal: null, tail: '' };
-const failure = (tail) => ({ code: 1, signal: null, tail });
+const failure = (diagnostic, command = diagnostic.startsWith('npm') ? 'npm ci' : 'apt-get update') => ({
+  code: 1, signal: null,
+  tail: `${diagnostic}\nfailed to solve: process "/bin/sh -c ${command}" did not complete successfully: exit code: 1`,
+});
 
 class BuildFixture {
   calls = [];
@@ -62,4 +65,20 @@ test('does not start a build after cancellation', async () => {
   const fixture = new BuildFixture([]);
   await assert.rejects(fixture.builder.build(['build', 'web'], AbortSignal.abort()));
   assert.deepEqual(fixture.calls, []);
+});
+
+for (const command of ['cargo build', 'npm run build', 'npm ci && npm run build']) {
+  test(`does not retry a later failed compile step: ${command}`, async () => {
+    const failed = failure('npm error code ETIMEDOUT', command);
+    const fixture = new BuildFixture([failed]);
+    assert.equal(await fixture.builder.build(['build', 'web']), failed);
+    assert.deepEqual(fixture.delays, []);
+  });
+}
+
+test('requires a terminal BuildKit failure, not just a log signature', async () => {
+  const failed = { code: 1, signal: null, tail: 'npm error code ETIMEDOUT' };
+  const fixture = new BuildFixture([failed]);
+  assert.equal(await fixture.builder.build(['build', 'web']), failed);
+  assert.deepEqual(fixture.delays, []);
 });
