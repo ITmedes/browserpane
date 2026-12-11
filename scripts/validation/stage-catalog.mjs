@@ -63,6 +63,8 @@ export class ValidationStageCatalog {
         'scripts/ci/compose-diagnostics-collector.test.mjs',
         'scripts/ci/diagnostic-redactor.test.mjs',
         'scripts/ci/gateway-compose-e2e-wrapper.test.mjs',
+        'scripts/ci/build-compose-images.test.mjs',
+        'scripts/ci/compose-image-builder.test.mjs',
         'scripts/observability/grafana-api-probe.test.mjs',
         'scripts/observability/grafana-dashboard-contract.test.mjs',
         'scripts/observability/grafana-validation-stack.test.mjs',

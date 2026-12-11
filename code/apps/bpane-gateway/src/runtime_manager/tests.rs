@@ -2014,3 +2014,7 @@ async fn docker_runtime_reports_active_browser_context_writer() {
         None
     );
 }
+
+#[cfg(unix)]
+#[path = "docker/container_lifecycle_tests.rs"]
+mod container_lifecycle_tests;

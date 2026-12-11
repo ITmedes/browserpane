@@ -1524,6 +1524,12 @@ compatibility alias to the same implementation.
 
 ## Build, Unit Tests, And Local Smokes
 
+Compose image construction retries recognized apt/npm download failures at most
+twice (5 and 15 second backoff) through `scripts/ci/build-compose-images.mjs`.
+Startup, application tests, and cleanup remain fail-closed. Direct Docker runtime
+cleanup explicitly removes a stopped container if automatic removal times out,
+then verifies its absence. See [the daily failure correction plan](docs/COMPOSE_DAILY_FAILURE_FIX_PLAN.md).
+
 Build and unit checks do not require the compose stack. Package scripts named
 `smoke:*` expect the local compose stack and local auth flow to be available
 unless the script documents a narrower setup.
