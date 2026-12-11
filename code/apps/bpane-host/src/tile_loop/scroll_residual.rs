@@ -66,6 +66,23 @@ pub(crate) struct ScrollResidualResult {
     pub scroll_thin_repair_frame: bool,
 }
 
+impl ScrollResidualResult {
+    pub(crate) fn forced_refresh(all_dirty: Vec<tiles::TileCoord>) -> Self {
+        Self {
+            all_dirty,
+            scroll_residual_ratio: None,
+            scroll_residual_fallback_full: true,
+            scroll_residual_tiles_frame: None,
+            scroll_potential_tiles_frame: None,
+            scroll_saved_tiles_frame: Some(0),
+            scroll_saved_ratio_frame: Some(0.0),
+            scroll_emit_ratio_frame: Some(1.0),
+            scroll_thin_mode_frame: false,
+            scroll_thin_repair_frame: false,
+        }
+    }
+}
+
 impl super::TileCaptureThread {
     /// Analyze scroll residual: partition content/chrome, build residual,
     /// compute ratios, manage thin mode and repair scheduling.
@@ -287,7 +304,12 @@ impl super::TileCaptureThread {
                     } else {
                         p.exposed_strip_coords.clone()
                     };
-                    if self.scroll_thin_mode_enabled && !strip_dirty.is_empty() {
+                    if self.scroll_thin_mode_enabled
+                        && !strip_dirty.is_empty()
+                        && crate::scroll::policy::can_emit_exposed_strip_only(
+                            p.interior_residual_tiles,
+                        )
+                    {
                         all_dirty = strip_dirty;
                         all_dirty.extend(p.chrome_emit_coords.iter().copied());
                         self.scroll_thin_mode_active = true;

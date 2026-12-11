@@ -149,7 +149,7 @@ describe('SessionTransportRuntime', () => {
 
     expect(createTransport).toHaveBeenCalledOnce();
     const [url, options] = createTransport.mock.calls[0];
-    expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&_=\d+\.\w+$/);
+    expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&tile_group=zstd&_=\d+\.\w+$/);
     expect(options).toEqual({});
     expect(onConnect).toHaveBeenCalledOnce();
   });
@@ -174,7 +174,7 @@ describe('SessionTransportRuntime', () => {
 
     expect(createTransport).toHaveBeenCalledOnce();
     const [url] = createTransport.mock.calls[0];
-    expect(url).toMatch(/^https:\/\/localhost:4433\?session_ticket=session-ticket&_=\d+\.\w+$/);
+    expect(url).toMatch(/^https:\/\/localhost:4433\?session_ticket=session-ticket&tile_group=zstd&_=\d+\.\w+$/);
   });
 
   it('adds the recorder client role to the transport URL when requested', async () => {
@@ -197,8 +197,44 @@ describe('SessionTransportRuntime', () => {
 
     const [url] = createTransport.mock.calls[0];
     expect(url).toMatch(
-      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&_=\d+\.\w+$/,
+      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&tile_group=zstd&_=\d+\.\w+$/,
     );
+  });
+
+  it('asks for the urgent stream only with a receiver and hands every one over', async () => {
+    const transport = {
+      ...createMockTransport(),
+      incomingUnidirectionalStreams: new MockReadableStream<ReadableStream<Uint8Array>>(),
+    };
+    const createTransport = vi.fn((url: string, options: WebTransportOptions) => {
+      void url;
+      void options;
+      return transport as unknown as WebTransport;
+    });
+    const onUniStream = vi.fn();
+    const { runtime } = createRuntime({ createTransport, onUniStream, pingIntervalMs: 1000 });
+
+    await runtime.connect({
+      gatewayUrl: 'https://localhost:4433',
+      token: 'test-token',
+      clientRole: 'recorder',
+    });
+
+    const [url] = createTransport.mock.calls[0];
+    expect(url).toMatch(
+      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/,
+    );
+    const urgent = new MockReadableStream<Uint8Array>() as unknown as ReadableStream<Uint8Array>;
+    transport.incomingUnidirectionalStreams.pushValue(urgent);
+    await vi.waitFor(() => expect(onUniStream).toHaveBeenCalledWith(urgent));
+
+    const plain = createRuntime({ createTransport, pingIntervalMs: 1000 });
+    await plain.runtime.connect({ gatewayUrl: 'https://localhost:4433', token: 'test-token' });
+    expect(createTransport.mock.calls[1][0]).not.toContain('urgent_stream');
+    // Tile groups are offered with or without the urgent stream.
+    expect(createTransport.mock.calls[1][0]).toMatch(/&tile_group=zstd&_=\d+\.\w+$/);
+    runtime.disconnect();
+    plain.runtime.disconnect();
   });
 
   it('passes server certificate hashes when fetch returns a valid hash', async () => {

@@ -95,6 +95,8 @@ export class InputController {
 
   // Set by BpaneSession when server capabilities are received
   serverSupportsKeyEventEx = false;
+  // Every key the remote side currently believes is down (code -> key).
+  private readonly heldKeys = new Map<string, string>();
 
   constructor(deps: InputControllerDeps) {
     this.canvas = deps.canvas;
@@ -291,6 +293,7 @@ export class InputController {
       keyboardTarget,
       signal,
     });
+    this.bindHeldKeyRelease(keyboardTarget, signal);
 
     this.compositionText.bind({
       keyboardTarget,
@@ -305,8 +308,43 @@ export class InputController {
     }
   }
 
+  /**
+   * The browser delivers no keyup once focus has left: release what the remote side
+   * still holds, or the key (often a modifier from the shortcut that switched windows)
+   * stays pressed for this viewer, other viewers and the agent sharing the browser.
+   */
+  private bindHeldKeyRelease(keyboardTarget: HTMLElement, signal: AbortSignal): void {
+    const documentLike = this.canvas.ownerDocument;
+    documentLike.defaultView?.addEventListener('blur', () => this.releaseHeldKeys(), { signal });
+    documentLike.addEventListener('visibilitychange', () => {
+      if (documentLike.visibilityState === 'hidden') this.releaseHeldKeys();
+    }, { signal });
+    keyboardTarget.addEventListener('blur', () => {
+      // A click on the canvas briefly parks focus on the body before it returns here;
+      // only focus that settled on another control ends the held keys.
+      setTimeout(() => {
+        const active = documentLike.activeElement;
+        if (!signal.aborted && active && active !== keyboardTarget && active !== documentLike.body
+          && active !== this.canvas) this.releaseHeldKeys();
+      }, 0);
+    }, { signal });
+  }
+
+  /** Send key-up for every key still held remotely and forget local modifier state. */
+  releaseHeldKeys(): void {
+    const held = [...this.heldKeys];
+    this.heldKeys.clear();
+    for (const [code, key] of held) {
+      this.sendKeyEvent(code, key, false, false, false, false, false, false);
+      this.suppressedKeyups.suppress(code); // A late physical keyup must not release twice.
+    }
+    this.macModifiers.reset();
+    this.shortcutKeyRelease.reset();
+  }
+
   /** Remove all DOM event listeners. */
   destroy(): void {
+    this.releaseHeldKeys(); // While the transport can still carry the releases.
     if (this.inputAbortController) {
       this.inputAbortController.abort();
       this.inputAbortController = null;
@@ -371,6 +409,8 @@ export class InputController {
     if (!payload) {
       return false;
     }
+    if (down) this.heldKeys.set(code, key);
+    else this.heldKeys.delete(code);
     this.sendFrame(CH_INPUT, payload);
     return true;
   }

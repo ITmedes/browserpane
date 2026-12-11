@@ -52,6 +52,7 @@ impl super::TileCaptureThread {
         self.last_cdp_scroll_y = None;
         self.cdp_scroll_anchor = None;
         self.prev_frame = None;
+        self.readback.invalidate();
         self.content_origin_y = 0;
         self.grid_offset_y = 0;
         self.last_scroll_region_top = 0;

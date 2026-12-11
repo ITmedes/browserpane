@@ -21,6 +21,14 @@ class MockReadableStream {
   fail(error: unknown): void {
     this.reader.fail(error);
   }
+
+  get cancelCalls(): number {
+    return this.reader.cancelCalls;
+  }
+
+  get readCalls(): number {
+    return this.reader.readCalls;
+  }
 }
 
 class MockReader {
@@ -31,6 +39,12 @@ class MockReader {
   }> = [];
   private ended = false;
   private failure: unknown = null;
+  cancelCalls = 0;
+  readCalls = 0;
+
+  async cancel(): Promise<void> {
+    this.cancelCalls += 1;
+  }
 
   pushValue(value: Uint8Array): void {
     if (this.resolvers.length > 0) {
@@ -57,6 +71,7 @@ class MockReader {
   }
 
   async read(): Promise<{ value: Uint8Array | undefined; done: boolean }> {
+    this.readCalls += 1;
     if (this.failure !== null) {
       const error = this.failure;
       this.failure = null;
@@ -74,9 +89,8 @@ class MockReader {
   }
 }
 
-function createRuntime() {
+function createRuntime(onFrame = vi.fn()) {
   let connected = true;
-  const onFrame = vi.fn();
   const recordRx = vi.fn();
   const onReadError = vi.fn();
   const runtime = new SessionStreamReaderRuntime({
@@ -170,5 +184,71 @@ describe('SessionStreamReaderRuntime', () => {
     await readPromise;
 
     expect(onReadError).not.toHaveBeenCalled();
+  });
+
+  it('cancels a stream whose read fails, so the gateway stops writing to it', async () => {
+    const { runtime, readable, onReadError } = createRuntime();
+    const readPromise = runtime.readStream({
+      readable: readable as unknown as ReadableStream<Uint8Array>,
+    });
+
+    readable.fail(new Error('stream reset'));
+
+    await expect(readPromise).resolves.toBe('failed');
+    expect(onReadError).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
+  });
+
+  it('fails and cancels a stream whose framing is lost', async () => {
+    const { runtime, readable, onFrame } = createRuntime();
+    const readPromise = runtime.readStream({
+      readable: readable as unknown as ReadableStream<Uint8Array>,
+    });
+
+    // A length no gateway sends: nothing after it can be parsed.
+    readable.pushValue(new Uint8Array([CH_CONTROL, 0xff, 0xff, 0xff, 0xff]));
+
+    await expect(readPromise).resolves.toBe('failed');
+    expect(onFrame).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
+  });
+
+  it('fails and cancels a stream whose frame handler throws', async () => {
+    const { runtime, readable } = createRuntime(vi.fn(() => {
+      throw new Error('handler boom');
+    }));
+    const readPromise = runtime.readStream({
+      readable: readable as unknown as ReadableStream<Uint8Array>,
+    });
+
+    readable.pushValue(encodeFrame(CH_CONTROL, new Uint8Array([0x04])));
+
+    await expect(readPromise).resolves.toBe('failed');
+    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
+  });
+
+  it('cancels unread a stream that arrives after the session disconnected', async () => {
+    const { runtime, readable, setConnected } = createRuntime();
+    setConnected(false);
+
+    await expect(runtime.readStream({
+      readable: readable as unknown as ReadableStream<Uint8Array>,
+    })).resolves.toBe('ended');
+
+    expect(readable.readCalls).toBe(0);
+    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
+  });
+
+  it('leaves a stream read to its end alone', async () => {
+    const { runtime, readable } = createRuntime();
+    const readPromise = runtime.readStream({
+      readable: readable as unknown as ReadableStream<Uint8Array>,
+    });
+
+    readable.end();
+
+    await expect(readPromise).resolves.toBe('ended');
+    await Promise.resolve();
+    expect(readable.cancelCalls).toBe(0);
   });
 });

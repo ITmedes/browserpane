@@ -1,6 +1,8 @@
 import type { TileInfo } from './nal.js';
 import type { TileGridConfig } from './tile-cache.js';
 import type { WebGLTileRenderer } from './webgl-compositor.js';
+import type { VideoPresentationStats } from './render/video-presentation-stats.js';
+import { VideoFrameQueue } from './render/video-frame-queue.js';
 
 interface VideoRegion {
   x: number;
@@ -34,14 +36,19 @@ export class SessionVideoDisplayRuntime {
   private readonly now: () => number;
   private readonly staleMs: number;
 
-  private pendingVideoFrame: VideoFrame | null = null;
-  private pendingTileInfo: TileInfo | null = null;
+  private readonly pendingFrames = new VideoFrameQueue();
   private videoBuffer: HTMLCanvasElement | null = null;
   private videoBufferCtx: CanvasRenderingContext2D | null = null;
   private videoBufferTileInfo: TileInfo | null = null;
   private lastVideoFrameAtMs = 0;
   private displayLoopRunning = false;
   private displayDirty = false;
+  private readonly presentation: VideoPresentationStats = {
+    decodedOutputs: 0, supersededFrames: 0, rejectedFrames: 0,
+    textureCommits: 0, overlayClears: 0, lastCommitAtMs: 0, maxCommitGapMs: 0,
+  };
+
+  getPresentationStats(): VideoPresentationStats { return { ...this.presentation }; }
 
   constructor(input: SessionVideoDisplayRuntimeInput) {
     this.canvas = input.canvas;
@@ -71,24 +78,19 @@ export class SessionVideoDisplayRuntime {
   }
 
   handleDecodedFrame(frame: VideoFrame, tileInfo: TileInfo | null): void {
-    if (!this.ctx && !this.glRenderer) {
+    this.presentation.decodedOutputs++;
+    if ((!this.ctx && !this.glRenderer) || !this.canDisplayFrame(tileInfo)) {
+      this.presentation.rejectedFrames++;
       frame.close();
       return;
     }
-    if (this.pendingVideoFrame) {
-      this.pendingVideoFrame.close();
-    }
-    this.pendingVideoFrame = frame;
-    this.pendingTileInfo = tileInfo;
+    this.presentation.supersededFrames += this.pendingFrames.push(frame, tileInfo, this.now());
     this.displayDirty = true;
   }
 
   clearVideoOverlay(): void {
-    if (this.pendingVideoFrame) {
-      this.pendingVideoFrame.close();
-      this.pendingVideoFrame = null;
-    }
-    this.pendingTileInfo = null;
+    if (this.pendingFrames.size || this.lastVideoFrameAtMs) this.presentation.overlayClears++;
+    this.presentation.rejectedFrames += this.pendingFrames.clear();
     this.videoBuffer = null;
     this.videoBufferCtx = null;
     this.videoBufferTileInfo = null;
@@ -113,15 +115,24 @@ export class SessionVideoDisplayRuntime {
   };
 
   private commitPendingFrame(): void {
-    if (!this.pendingVideoFrame) {
+    const { pending, discarded } = this.pendingFrames.take(this.now());
+    this.presentation.supersededFrames += discarded;
+    if (!pending) return;
+    this.displayDirty = this.pendingFrames.size > 0;
+    // Reliable tile batches can retire or move a region after decoder output
+    // but before the next animation frame. Never upload that obsolete frame.
+    if (!this.canDisplayFrame(pending.tileInfo)) {
+      pending.frame.close();
+      this.presentation.rejectedFrames++;
+      this.clearVideoOverlay();
       return;
     }
 
     if (this.glRenderer) {
-      this.glRenderer.uploadVideoFrame(this.pendingVideoFrame);
+      this.glRenderer.uploadVideoFrame(pending.frame);
     } else {
-      const frameWidth = this.pendingVideoFrame.displayWidth;
-      const frameHeight = this.pendingVideoFrame.displayHeight;
+      const frameWidth = pending.frame.displayWidth;
+      const frameHeight = pending.frame.displayHeight;
       if (!this.videoBuffer || this.videoBuffer.width !== frameWidth || this.videoBuffer.height !== frameHeight) {
         this.videoBuffer = this.createCanvas();
         this.videoBuffer.width = frameWidth;
@@ -129,18 +140,29 @@ export class SessionVideoDisplayRuntime {
         this.videoBufferCtx = this.videoBuffer.getContext('2d');
       }
       if (this.videoBufferCtx) {
-        this.videoBufferCtx.drawImage(this.pendingVideoFrame, 0, 0);
+        this.videoBufferCtx.drawImage(pending.frame, 0, 0);
       }
     }
 
-    this.pendingVideoFrame.close();
-    this.videoBufferTileInfo = this.pendingTileInfo;
+    pending.frame.close();
+    this.videoBufferTileInfo = pending.tileInfo;
     this.lastVideoFrameAtMs = this.now();
-    this.pendingVideoFrame = null;
-    this.pendingTileInfo = null;
+    if (this.presentation.lastCommitAtMs > 0) {
+      this.presentation.maxCommitGapMs = Math.max(this.presentation.maxCommitGapMs,
+        this.lastVideoFrameAtMs - this.presentation.lastCommitAtMs);
+    }
+    this.presentation.textureCommits++;
+    this.presentation.lastCommitAtMs = this.lastVideoFrameAtMs;
   }
 
   private drawOverlay(): void {
+    // Datagrams and decoder callbacks are independent of the reliable tile
+    // stream. In tile mode only that stream authorizes an overlay. In
+    // particular, a cached tile frame must not repaint a lossless exit repair.
+    if (!this.canDisplayFrame(this.videoBufferTileInfo)) {
+      this.clearVideoOverlay();
+      return;
+    }
     const isFresh = this.lastVideoFrameAtMs > 0
       && (this.now() - this.lastVideoFrameAtMs) <= this.staleMs;
     if (!isFresh) {
@@ -192,5 +214,18 @@ export class SessionVideoDisplayRuntime {
         region.x, region.y, region.w, region.h,
       );
     }
+  }
+
+  private canDisplayFrame(tile: TileInfo | null): boolean {
+    const grid = this.getGridConfig();
+    if (!grid) return true;
+    const region = this.getVideoRegion();
+    if (!region || region.w <= 0 || region.h <= 0) return false;
+    // Legacy full-screen video is cropped to the authorized region below.
+    // Region-coded video must match the committed capture rectangle exactly;
+    // an old geometry may otherwise cover freshly repaired lossless pixels.
+    return !tile || (tile.tileX === region.x && tile.tileY === region.y
+      && tile.tileW === region.w && tile.tileH === region.h
+      && tile.screenW === grid.screenW && tile.screenH === grid.screenH);
   }
 }

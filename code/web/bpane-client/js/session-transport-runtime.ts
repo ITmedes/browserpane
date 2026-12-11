@@ -1,4 +1,5 @@
 import type { SessionClientRole } from './bpane-types.js';
+import { TILE_GROUP_OFFER } from './render/tile-group.js';
 import { UnsupportedFeatureError } from './shared/errors.js';
 
 export interface SessionTransportRuntimeInput {
@@ -6,6 +7,12 @@ export interface SessionTransportRuntimeInput {
   onDisconnect?: (reason: string) => void;
   onError?: (error: Error) => void;
   onStream?: (stream: WebTransportBidirectionalStream) => void | Promise<void>;
+  /**
+   * Receives the streams the gateway opens to this viewer. Given, the viewer
+   * asks for the urgent stream (cursor and audio frames apart from tiles);
+   * a gateway that does not offer one ignores the request.
+   */
+  onUniStream?: (stream: ReadableStream<Uint8Array>) => void | Promise<void>;
   onDatagram?: (datagram: Uint8Array) => void;
   onDatagramReadError?: (error: unknown) => void;
   sendPing?: () => void;
@@ -24,6 +31,8 @@ export interface SessionTransportConnectOptions {
   token?: string;
   clientRole?: SessionClientRole;
   certHashUrl?: string;
+  /** The page is hidden as it connects (`hidden=1`); older gateways ignore it. */
+  hidden?: boolean;
 }
 
 export class SessionTransportRuntime {
@@ -31,6 +40,7 @@ export class SessionTransportRuntime {
   private readonly onDisconnect?: (reason: string) => void;
   private readonly onError?: (error: Error) => void;
   private readonly onStream?: (stream: WebTransportBidirectionalStream) => void | Promise<void>;
+  private readonly onUniStream?: (stream: ReadableStream<Uint8Array>) => void | Promise<void>;
   private readonly onDatagram?: (datagram: Uint8Array) => void;
   private readonly onDatagramReadError?: (error: unknown) => void;
   private readonly sendPing?: () => void;
@@ -50,6 +60,7 @@ export class SessionTransportRuntime {
     this.onDisconnect = input.onDisconnect;
     this.onError = input.onError;
     this.onStream = input.onStream;
+    this.onUniStream = input.onUniStream;
     this.onDatagram = input.onDatagram;
     this.onDatagramReadError = input.onDatagramReadError;
     this.sendPing = input.sendPing;
@@ -70,9 +81,12 @@ export class SessionTransportRuntime {
     }
     const queryParam = connectTicket ? 'session_ticket' : 'access_token';
     const queryValue = connectTicket ?? accessToken!;
-    const extraParams = options.clientRole === 'recorder'
-      ? '&client_role=recorder'
-      : '';
+    // Every viewer of this build expands compressed tile groups (its frame
+    // router, render/tile-group.ts); the urgent stream only with a handler.
+    const extraParams = (options.clientRole === 'recorder' ? '&client_role=recorder' : '')
+      + (this.onUniStream ? '&urgent_stream=1' : '')
+      + (options.hidden ? '&hidden=1' : '')
+      + `&${TILE_GROUP_OFFER}`;
     const url = `${options.gatewayUrl}?${queryParam}=${encodeURIComponent(queryValue)}${extraParams}&_=${nonce}`;
     const certHash = options.certHashUrl ? await this.fetchCertHash(options.certHashUrl) : null;
 
@@ -101,6 +115,7 @@ export class SessionTransportRuntime {
       });
 
       void this.readStreams(transport);
+      void this.readUniStreams(transport);
       void this.readDatagrams(transport);
       this.startPingTimer();
     } catch (error) {
@@ -173,6 +188,30 @@ export class SessionTransportRuntime {
         }
         if (value) {
           void this.onStream?.(value);
+        }
+      }
+    } catch (error) {
+      if (!this.connected) {
+        return;
+      }
+      const runtimeError = error instanceof Error ? error : new Error(String(error));
+      this.onError?.(runtimeError);
+    }
+  }
+
+  private async readUniStreams(transport: WebTransport): Promise<void> {
+    if (!this.onUniStream || !transport.incomingUnidirectionalStreams) {
+      return;
+    }
+    const reader = transport.incomingUnidirectionalStreams.getReader();
+    try {
+      while (this.connected) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (value) {
+          void this.onUniStream(value as ReadableStream<Uint8Array>);
         }
       }
     } catch (error) {

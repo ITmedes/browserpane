@@ -11,6 +11,30 @@ use tracing::{debug, trace};
 
 use crate::capture::ffmpeg::CaptureRegion;
 
+#[cfg(test)]
+#[path = "cdp_video/resize_tests.rs"]
+mod resize_tests;
+
+#[cfg(test)]
+#[path = "cdp_video/browser_resize_tests.rs"]
+mod browser_resize_tests;
+
+#[cfg(test)]
+#[path = "cdp_video/hint_retry_tests.rs"]
+mod hint_retry_tests;
+
+#[cfg(test)]
+#[path = "cdp_video/text_command_tests.rs"]
+mod text_command_tests;
+
+#[cfg(test)]
+#[path = "cdp_video/target_selection_tests.rs"]
+mod target_selection_tests;
+
+#[path = "cdp_video/probe_stats.rs"]
+mod probe_stats;
+use probe_stats::{HintHold, ProbeStats};
+
 const DEFAULT_DEBUG_PORT: u16 = 9222;
 const DEFAULT_POLL_MS: u64 = 80;
 const EVAL_TIMEOUT_MS: u64 = 450;
@@ -193,12 +217,18 @@ impl BrowserCdpHandle {
         {
             return false;
         }
-        match tokio::time::timeout(self.text_timeout + Duration::from_millis(20), response_rx).await
-        {
+        // A command picked up just before its deadline is then in flight for
+        // up to the reply timeout. Giving up earlier would let the caller's
+        // XTEST fallback type text that Chromium is still about to insert.
+        match tokio::time::timeout(text_response_wait(self.text_timeout), response_rx).await {
             Ok(Ok(sent)) => sent,
             _ => false,
         }
     }
+}
+
+fn text_response_wait(text_timeout: Duration) -> Duration {
+    text_timeout + Duration::from_millis(EVAL_TIMEOUT_MS + 20)
 }
 
 fn can_dispatch_direct_wheel(hint: &PageHintState) -> bool {
@@ -216,6 +246,14 @@ fn should_switch_to_focused_target(
         && next_hint.visible
         && next_hint.focused
         && current_ws_url != Some(next_url)
+}
+
+/// Whether an unfocused target is worth a scan for the tab that took focus.
+/// The DevTools-active tab is compared with the list on every poll, so while
+/// the followed target is that tab a scan cannot find a better one; with
+/// focus emulation it would only find background tabs that also report focus.
+fn focus_rescan_needed(hint: &PageHintState, current_is_active: bool) -> bool {
+    !hint.focused && !current_is_active
 }
 
 pub async fn resize_visible_target_window(width: u16, height: u16) -> bool {
@@ -238,7 +276,8 @@ pub async fn resize_visible_target_window(width: u16, height: u16) -> bool {
     let probe_js = build_video_probe_js(false, DEFAULT_SCROLL_PAUSE_WINDOW_MS, 0);
     let mut request_id = 1;
     let Some((ws_url, mut stream, hint)) =
-        connect_visible_target_stream(&http, debug_port, None, &probe_js, &mut request_id).await
+        connect_visible_target_stream(&http, debug_port, None, &probe_js, &mut request_id, &mut 0)
+            .await
     else {
         debug!(
             width,
@@ -249,8 +288,13 @@ pub async fn resize_visible_target_window(width: u16, height: u16) -> bool {
         return false;
     };
 
-    let resized = resize_window_via_stream(
-        &mut stream,
+    let Some(window) = cdp_window_info(&mut stream, &mut request_id).await else {
+        return false;
+    };
+    let resized = resize_window_via_browser(
+        &http,
+        debug_port,
+        window,
         u32::from(width),
         u32::from(height),
         hint.device_scale_factor_milli,
@@ -272,6 +316,43 @@ pub async fn resize_visible_target_window(width: u16, height: u16) -> bool {
         debug!(width, height, target = %ws_url, "cdp window resize failed");
     }
     resized
+}
+
+async fn resize_window_via_browser(
+    http: &reqwest::Client,
+    port: u16,
+    window: CdpWindowInfo,
+    width: u32,
+    height: u32,
+    scale_milli: u16,
+    request_id: &mut u64,
+) -> bool {
+    // A page target can close while its top-level window remains alive. Do not
+    // normalize that window until a page-independent control stream is ready.
+    let Some(mut stream) = connect_browser_stream(http, port).await else {
+        return false;
+    };
+    resize_window_via_stream(&mut stream, window, width, height, scale_milli, request_id).await
+}
+
+async fn connect_browser_stream(http: &reqwest::Client, port: u16) -> Option<CdpWsStream> {
+    let endpoint = format!("http://127.0.0.1:{port}/json/version");
+    let metadata = http
+        .get(endpoint)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Value>()
+        .await
+        .ok()?;
+    let url = metadata.get("webSocketDebuggerUrl")?.as_str()?;
+    let (stream, _) = tokio::time::timeout(Duration::from_millis(1200), connect_async(url))
+        .await
+        .ok()?
+        .ok()?;
+    Some(stream)
 }
 
 const VIDEO_PROBE_JS_TEMPLATE: &str = r#"(() => {
@@ -806,21 +887,29 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
         let mut warned_no_targets = false;
         let mut force_target_refresh = true;
         let mut prefetched_hint: Option<PageHintState> = None;
+        let mut stats = ProbeStats::from_env();
+        let mut hold = HintHold::from_env();
 
         loop {
+            stats.report_if_due();
             if ws_stream.is_none() || force_target_refresh {
                 force_target_refresh = false;
+                stats.rescans += 1;
                 match connect_visible_target_stream(
                     &http,
                     debug_port,
                     ws_url.as_deref(),
                     &video_probe_js,
                     &mut request_id,
+                    &mut stats.probed,
                 )
                 .await
                 {
                     Some((next_url, stream, hint)) => {
                         warned_no_targets = false;
+                        if ws_url.as_deref() != Some(next_url.as_str()) {
+                            stats.switches += 1;
+                        }
                         ws_url = Some(next_url);
                         ws_stream = Some(stream);
                         prefetched_hint = Some(hint);
@@ -878,8 +967,11 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
                 continue;
             }
 
+            stats.polls += 1;
+            let mut current_is_active = false;
             if let Some(active_url) = current_active_page_target_url(&http, debug_port).await {
-                if ws_url.as_deref() != Some(active_url.as_str()) {
+                current_is_active = ws_url.as_deref() == Some(active_url.as_str());
+                if !current_is_active {
                     debug!(
                         from_target = ws_url.as_deref().unwrap_or("<unknown>"),
                         to_target = %active_url,
@@ -895,8 +987,27 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
 
             let Some(mut hint) = (match prefetched_hint.take() {
                 Some(hint) => Some(hint),
-                None => evaluate_page_hint(stream, &video_probe_js, &mut request_id).await,
+                None => {
+                    evaluate_page_hint_with_retry(
+                        stream,
+                        &video_probe_js,
+                        &mut request_id,
+                        &mut stats,
+                    )
+                    .await
+                }
             }) else {
+                stats.failures += 1;
+                if let Some(mut held) = hold.repeat(current_is_active, std::time::Instant::now()) {
+                    // A busy page, not a gone one: with BPANE_CDP_HINT_HOLD_MS its
+                    // connection and region stay for that long after its last answer.
+                    stats.held += 1;
+                    update_seq = update_seq.wrapping_add(1).max(1);
+                    held.update_seq = update_seq;
+                    set_shared_state(&shared, held);
+                    tokio::time::sleep(poll_interval).await;
+                    continue;
+                }
                 ws_stream = None;
                 prefetched_hint = None;
                 set_shared_state(&shared, PageHintState::default());
@@ -906,13 +1017,15 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
                 continue;
             };
 
-            if !hint.focused {
+            if focus_rescan_needed(&hint, current_is_active) {
+                stats.rescans += 1;
                 if let Some((next_url, next_stream, next_hint)) = connect_visible_target_stream(
                     &http,
                     debug_port,
                     ws_url.as_deref(),
                     &video_probe_js,
                     &mut request_id,
+                    &mut stats.probed,
                 )
                 .await
                 {
@@ -927,6 +1040,7 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
                             to_target = %next_url,
                             "cdp switching to newly focused target"
                         );
+                        stats.switches += 1;
                         set_shared_state(&shared, PageHintState::default());
                         ws_url = Some(next_url);
                         ws_stream = Some(next_stream);
@@ -951,6 +1065,8 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
 
             update_seq = update_seq.wrapping_add(1).max(1);
             hint.update_seq = update_seq;
+            stats.published(&hint);
+            hold.published(&hint, current_is_active, std::time::Instant::now());
             set_shared_state(&shared, hint);
             let sleep = tokio::time::sleep(poll_interval);
             tokio::pin!(sleep);
@@ -1156,6 +1272,7 @@ async fn connect_visible_target_stream(
     current_ws_url: Option<&str>,
     video_probe_js: &str,
     request_id: &mut u64,
+    probed: &mut u32,
 ) -> Option<(String, CdpWsStream, PageHintState)> {
     let targets = fetch_targets(http, port).await?;
     let active_ws_url = active_page_target_url(&targets).map(str::to_string);
@@ -1172,7 +1289,9 @@ async fn connect_visible_target_stream(
         let Ok((mut stream, _)) = connect_async(url).await else {
             continue;
         };
-        let Some(hint) = evaluate_page_hint(&mut stream, video_probe_js, request_id).await else {
+        *probed = probed.saturating_add(1);
+        let Some(mut hint) = evaluate_page_hint(&mut stream, video_probe_js, request_id).await
+        else {
             continue;
         };
         if !hint.visible {
@@ -1184,6 +1303,23 @@ async fn connect_visible_target_stream(
                 "cdp skipping hidden target"
             );
             continue;
+        }
+        // The DevTools-active page is the tab the window shows, and the
+        // candidates start with it. While it is visible its hint is the one
+        // to follow, focused or not, and no other target needs a probe: with
+        // focus emulation every background tab also reports itself visible
+        // and focused, and choosing one of those left the hint ambiguous and
+        // alternating with the active tab on every poll.
+        if active_ws_url.as_deref() == Some(url) {
+            hint.focus_ambiguous = false;
+            debug!(
+                target = %url,
+                focused = hint.focused,
+                title = title,
+                url_hint = url_hint,
+                "cdp selected active target"
+            );
+            return Some((url.to_string(), stream, hint));
         }
         if hint.focused {
             focused_candidates.push(CandidateStream {
@@ -1260,6 +1396,24 @@ async fn connect_visible_target_stream(
     None
 }
 
+async fn evaluate_page_hint_with_retry(
+    stream: &mut CdpWsStream,
+    probe: &str,
+    request_id: &mut u64,
+    stats: &mut ProbeStats,
+) -> Option<PageHintState> {
+    if let Some(hint) = evaluate_page_hint(stream, probe, request_id).await {
+        return Some(hint);
+    }
+    stats.retries += 1;
+    // A busy renderer can miss one deadline while video decode continues.
+    // Retry once, on the same connection with a fresh request ID. Late replies
+    // cannot be mistaken for the new observation. Do not manufacture freshness
+    // or retry an explicit hidden/empty/changed-region observation.
+    tracing::warn!("video hint probe delayed; trying one bounded refresh");
+    evaluate_page_hint(stream, probe, request_id).await
+}
+
 async fn evaluate_page_hint(
     stream: &mut CdpWsStream,
     video_probe_js: &str,
@@ -1294,15 +1448,12 @@ fn reject_pending_text_commands(text_rx: &mut mpsc::Receiver<TextCommand>) {
 
 async fn resize_window_via_stream(
     stream: &mut CdpWsStream,
+    window: CdpWindowInfo,
     width: u32,
     height: u32,
     scale_milli: u16,
     request_id: &mut u64,
 ) -> bool {
-    let Some(window) = cdp_window_info(stream, request_id).await else {
-        return false;
-    };
-
     let dip_width = screen_px_to_window_dips(width, scale_milli);
     let dip_height = screen_px_to_window_dips(height, scale_milli);
     let restore_state = window
@@ -1321,7 +1472,7 @@ async fn resize_window_via_stream(
         tokio::time::sleep(Duration::from_millis(WINDOW_STATE_SETTLE_MS)).await;
     }
 
-    if !cdp_set_window_bounds(
+    let bounds_applied = cdp_set_window_bounds(
         stream,
         request_id,
         window.window_id,
@@ -1332,11 +1483,10 @@ async fn resize_window_via_stream(
             "height": dip_height
         }),
     )
-    .await
-    {
-        return false;
-    }
+    .await;
 
+    // A rejected or timed-out bounds request must not strand a window that we
+    // temporarily normalized. Preserve the failure result after this cleanup.
     if let Some(window_state) = restore_state {
         if !cdp_set_window_bounds(
             stream,
@@ -1351,7 +1501,7 @@ async fn resize_window_via_stream(
         tokio::time::sleep(Duration::from_millis(WINDOW_STATE_SETTLE_MS)).await;
     }
 
-    true
+    bounds_applied
 }
 
 fn screen_px_to_window_dips(px: u32, scale_milli: u16) -> u32 {
@@ -1590,12 +1740,43 @@ async fn cdp_set_window_bounds(
     .is_some()
 }
 
+/// How a CDP command ended, for callers that must know whether it may still
+/// take effect.
+#[derive(Debug, PartialEq)]
+enum CdpCommandOutcome {
+    /// Chromium replied with a result.
+    Result(Value),
+    /// Chromium replied with an error: the command had no effect.
+    Rejected,
+    /// Nothing was written to the socket.
+    NotSent,
+    /// Written, but the reply deadline passed or the connection ended first.
+    /// Chromium may have executed, or may still execute, the command.
+    Unacknowledged,
+}
+
 async fn send_cdp_command(
     stream: &mut CdpWsStream,
     request_id: &mut u64,
     method: &str,
     params: Value,
 ) -> Option<Value> {
+    match send_cdp_command_tracked(stream, request_id, method, params).await {
+        CdpCommandOutcome::Result(result) => Some(result),
+        _ => None,
+    }
+}
+
+async fn send_cdp_command_tracked(
+    stream: &mut CdpWsStream,
+    request_id: &mut u64,
+    method: &str,
+    params: Value,
+) -> CdpCommandOutcome {
+    let reply_outcome = |reply: Option<Value>| match reply {
+        Some(result) => CdpCommandOutcome::Result(result),
+        None => CdpCommandOutcome::Rejected,
+    };
     let current_request_id = *request_id;
     *request_id = request_id.wrapping_add(1).max(1);
     let cmd = json!({
@@ -1606,7 +1787,7 @@ async fn send_cdp_command(
     .to_string();
 
     if stream.send(Message::Text(cmd.into())).await.is_err() {
-        return None;
+        return CdpCommandOutcome::NotSent;
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(EVAL_TIMEOUT_MS);
@@ -1615,28 +1796,30 @@ async fn send_cdp_command(
         match tokio::time::timeout(remaining, stream.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
                 if let Some(result) = parse_cdp_command_reply(text.as_ref(), current_request_id) {
-                    return result;
+                    return reply_outcome(result);
                 }
             }
             Ok(Some(Ok(Message::Binary(bytes)))) => {
                 if let Ok(text) = std::str::from_utf8(bytes.as_ref()) {
                     if let Some(result) = parse_cdp_command_reply(text, current_request_id) {
-                        return result;
+                        return reply_outcome(result);
                     }
                 }
             }
             Ok(Some(Ok(Message::Ping(payload)))) => {
                 if stream.send(Message::Pong(payload)).await.is_err() {
-                    return None;
+                    return CdpCommandOutcome::Unacknowledged;
                 }
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => return None,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                return CdpCommandOutcome::Unacknowledged
+            }
             Ok(Some(Ok(_))) => {}
             Err(_) => break,
         }
     }
 
-    None
+    CdpCommandOutcome::Unacknowledged
 }
 
 fn parse_cdp_command_reply(payload: &str, request_id: u64) -> Option<Option<Value>> {
@@ -2017,7 +2200,7 @@ async fn handle_text_command(
         return true;
     }
 
-    let sent = send_cdp_command(
+    let outcome = send_cdp_command_tracked(
         stream,
         request_id,
         "Input.insertText",
@@ -2025,10 +2208,16 @@ async fn handle_text_command(
             "text": cmd.text,
         }),
     )
-    .await
-    .is_some();
-    let _ = cmd.response.send(sent);
-    sent
+    .await;
+    // The caller types the text through XTEST when told it was not injected.
+    // Once the command has been written, only an explicit error rules out that
+    // Chromium inserts it: a missing reply must not make the text appear twice.
+    let injected = matches!(
+        outcome,
+        CdpCommandOutcome::Result(_) | CdpCommandOutcome::Unacknowledged
+    );
+    let _ = cmd.response.send(injected);
+    matches!(outcome, CdpCommandOutcome::Result(_))
 }
 
 #[cfg(test)]

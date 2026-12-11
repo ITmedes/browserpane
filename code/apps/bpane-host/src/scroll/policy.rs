@@ -77,14 +77,19 @@ pub fn is_scroll_delta_quantized(scroll_dy: i16, quantum_px: u16) -> bool {
     dy % u32::from(quantum_px) == 0
 }
 
-/// Can we emit a ScrollCopy for this delta? Requires non-zero, quantized,
-/// and a whole number of tile rows.
+/// Can we emit a ScrollCopy for this delta? Non-row shifts are safe when
+/// position hashes are invalidated and every exact residual is repainted.
 pub fn can_emit_scroll_copy(scroll_dy: i16, quantum_px: u16, tile_size: u16) -> bool {
     if tile_size == 0 {
         return false;
     }
     let dy = i32::from(scroll_dy).unsigned_abs();
-    dy != 0 && is_scroll_delta_quantized(scroll_dy, quantum_px) && dy % u32::from(tile_size) == 0
+    dy != 0 && is_scroll_delta_quantized(scroll_dy, quantum_px)
+}
+
+/// Exposed-only emission must never discard a proven interior mismatch.
+pub fn can_emit_exposed_strip_only(interior_residual_tiles: usize) -> bool {
+    interior_residual_tiles == 0
 }
 
 /// Detect whether the scroll region covers only part of the viewport.

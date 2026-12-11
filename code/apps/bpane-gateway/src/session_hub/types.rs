@@ -55,6 +55,8 @@ pub struct ClientHandle {
     pub control_rx: mpsc::Receiver<ControlMessage>,
     /// One-shot gateway termination signal for this live client transport.
     pub termination_rx: oneshot::Receiver<SessionTerminationReason>,
+    /// What this viewer says about its page, shared with its transport tasks.
+    pub presence: Arc<super::ViewerPresence>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

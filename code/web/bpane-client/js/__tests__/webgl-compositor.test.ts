@@ -95,6 +95,8 @@ function createHardwareGl(renderer: string): WebGL2RenderingContext {
     createFramebuffer: vi.fn(() => ({})),
     bindFramebuffer: vi.fn(),
     framebufferTexture2D: vi.fn(),
+    FRAMEBUFFER_COMPLETE: 0x8CD5,
+    checkFramebufferStatus: vi.fn(() => 0x8CD5),
     deleteFramebuffer: vi.fn(),
     deleteTexture: vi.fn(),
     deleteBuffer: vi.fn(),
@@ -109,6 +111,57 @@ function createHardwareGl(renderer: string): WebGL2RenderingContext {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe('optional local presentation damage', () => {
+  it('is allocation/event-free when off, and uploads/cache resets are not presentation', () => {
+    const canvas = document.createElement('canvas');
+    const gl = createHardwareGl('ANGLE hardware');
+    Object.defineProperty(gl, 'canvas', { value: canvas });
+    const renderer = new WebGLTileRenderer(gl);
+    const notify = vi.fn(); canvas.addEventListener('bpane:presentation-damage', notify);
+    renderer.resize(40, 40); renderer.drawFill(1, 2, 3, 4, 0, 0, 0, 1);
+    expect(canvas.dataset.bpaneRenderer).toBe('webgl2');
+    expect(notify).not.toHaveBeenCalled();
+    canvas.dataset.bpaneEnhancement = 'on';
+    expect(renderer.drawCachedVideo(0, 0, 4, 4)).toBe(false);
+    renderer.uploadVideoFrame({ displayWidth: 4, displayHeight: 4 } as VideoFrame);
+    renderer.clearTileCache(); renderer.invalidateVideoTexture();
+    expect(notify).not.toHaveBeenCalled();
+    delete canvas.dataset.bpaneEnhancement; renderer.destroy();
+  });
+
+  it('reports actual destination coordinates after every visible path, including arbitrary scroll', () => {
+    const canvas = document.createElement('canvas');
+    const gl = createHardwareGl('ANGLE hardware');
+    Object.defineProperty(gl, 'canvas', { value: canvas });
+    const renderer = new WebGLTileRenderer(gl);
+    canvas.dataset.bpaneEnhancement = 'on';
+    const events: Array<{ x: number; y: number; w: number; h: number; kind: string }> = [];
+    canvas.addEventListener('bpane:presentation-damage', event => events.push((event as CustomEvent).detail));
+    renderer.resize(40, 40);
+    renderer.drawFill(1, 2, 3, 4, 0, 0, 0, 1);
+    const pixels = { data: new Uint8ClampedArray(3 * 4 * 4), width: 3, height: 4 } as ImageData;
+    renderer.drawTileImageData(1, 2, 3, 4, pixels);
+    renderer.drawTileImageData(1, 2, 3, 4, pixels, false);
+    renderer.drawTileImageBitmap(1, 2, 3, 4, { width: 3, height: 4 } as ImageBitmap);
+    const frame = { displayWidth: 4, displayHeight: 4 } as VideoFrame;
+    renderer.drawVideoFrame(1, 2, 3, 4, frame);
+    renderer.uploadVideoFrame(frame);
+    renderer.drawCachedVideo(1, 2, 3, 4);
+    renderer.drawCachedVideoCropped(0, 0, 2, 2, 1, 2, 3, 4);
+    renderer.drawTexImageSource(1, 2, 3, 4, canvas);
+    renderer.drawTexImageSourceCropped(canvas, 0, 0, 2, 2, 1, 2, 3, 4, 40, 40);
+    renderer.scrollCopy(0, -13, 2, 30, 35, 40, 40);
+    renderer.clear(); renderer.destroy();
+    expect(events.map(event => event.kind)).toEqual([
+      'reset', 'tile', 'tile', 'tile', 'tile', 'video', 'video', 'video', 'video', 'video', 'scroll', 'reset', 'reset',
+    ]);
+    for (const event of events.slice(1, 10)) expect(event).toMatchObject({ x: 1, y: 2, w: 3, h: 4 });
+    expect(events[10]).toEqual({ x: 0, y: 2, w: 35, h: 28, kind: 'scroll' });
+    expect(gl.drawArrays).toHaveBeenCalled();
+    expect(gl.blitFramebuffer).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('WebGLTileRenderer.tryCreate', () => {
@@ -234,6 +287,21 @@ describe('WebGLTileRenderer.tryCreate', () => {
 });
 
 describe('WebGLTileRenderer', () => {
+  it('keeps transient repair draws in the scratch texture without polluting retained tiles', () => {
+    const gl = createHardwareGl('ANGLE hardware') as any;
+    const renderer = new WebGLTileRenderer(gl);
+    const initialTextures = gl.createTexture.mock.calls.length;
+    const tile = { width: 2, height: 2, data: new Uint8ClampedArray(16) } as ImageData;
+    renderer.drawTileImageData(0, 0, 2, 2, tile, false);
+    renderer.drawTileImageData(2, 0, 2, 2, tile, false);
+    expect(gl.createTexture).toHaveBeenCalledTimes(initialTextures);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(2);
+    renderer.drawTileImageData(0, 0, 2, 2, tile);
+    renderer.drawTileImageData(2, 0, 2, 2, tile);
+    expect(gl.createTexture).toHaveBeenCalledTimes(initialTextures + 1);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(3);
+  });
+
   it('resizes and draws fills, ImageData, ImageBitmaps, and VideoFrames', () => {
     const gl = createHardwareGl('ANGLE (NVIDIA RTX 4090 Direct3D11 vs_5_0 ps_5_0)') as any;
     const renderer = new WebGLTileRenderer(gl);
@@ -315,8 +383,8 @@ describe('WebGLTileRenderer', () => {
     renderer.scrollCopy(0, -64, 64, 320, 400, 640, 480);
     expect(gl.createFramebuffer).toHaveBeenCalledTimes(1);
     expect(gl.blitFramebuffer.mock.calls[0]).toEqual([
-      0, 160, 400, 416,
-      0, 160, 400, 416,
+      0, 224, 400, 416,
+      0, 224, 400, 416,
       gl.COLOR_BUFFER_BIT,
       gl.NEAREST,
     ]);

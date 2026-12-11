@@ -11,7 +11,7 @@ use super::bootstrap::{send_initial_frames, InitialFramesContext};
 use super::egress::{spawn_agent_to_browser_task, EgressTaskContext};
 use super::ingress::{spawn_browser_to_agent_task, IngressTaskContext};
 use super::negotiation::{
-    negotiate_connection, reject_active_connection, ProtocolNegotiationConfig,
+    negotiate_connection, reject_active_connection, ConnectionProtocol, ProtocolNegotiationConfig,
 };
 use super::request::ValidatedConnectRequest;
 use super::tasks::{
@@ -95,6 +95,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
             &runtime.agent_socket_path,
             connect_request.client_role,
             transport_policy.allow_browser_downloads(),
+            connect_request.starts_hidden,
         )
         .await?;
     let client_id = client_handle.client_id;
@@ -106,6 +107,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
     let from_host = client_handle.from_host;
     let to_host = client_handle.to_host;
     let initial_frames = client_handle.initial_frames;
+    let presence = client_handle.presence;
 
     debug!(
         session_id,
@@ -116,6 +118,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
     );
 
     let session = Arc::new(Session::new(session_id, heartbeat_timeout));
+    session.set_heartbeat_exempt(presence.skips_picture());
     let session_clone = session.clone();
     tokio::spawn(async move {
         session_clone.run_heartbeat_monitor().await;
@@ -168,7 +171,13 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
             connection: connection.clone(),
             dgram_stats: dgram_stats.clone(),
             transport_policy: transport_policy.clone(),
+            // A negotiated viewer gets every command checked against its
+            // capabilities, so groups are expanded for it (tile_group.rs).
+            tile_groups: connect_request.tile_groups
+                && matches!(protocol, ConnectionProtocol::Legacy),
             protocol: protocol.clone(),
+            urgent_stream: connect_request.urgent_stream,
+            presence,
         },
         from_host,
     );

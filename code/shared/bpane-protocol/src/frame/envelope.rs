@@ -70,17 +70,34 @@ impl Frame {
     /// # Panics
     /// Panics if the payload exceeds the 16 MiB protocol limit.
     pub fn encode(&self) -> Bytes {
+        let header = self.encode_header();
+        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + self.payload.len());
+        buf.put_slice(&header);
+        buf.put_slice(&self.payload);
+        buf.freeze()
+    }
+
+    /// Encode only the wire header. [`Self::encode`] is exactly these bytes
+    /// followed by the payload, so a sender that already shares the payload
+    /// buffer can write the two parts without copying the payload.
+    ///
+    /// # Panics
+    /// Panics if the payload exceeds the 16 MiB protocol limit.
+    pub fn encode_header(&self) -> [u8; FRAME_HEADER_SIZE] {
         let payload_len = self.payload.len();
         assert!(
             payload_len <= MAX_PAYLOAD_SIZE as usize,
             "frame payload too large: {payload_len} bytes (max {MAX_PAYLOAD_SIZE})"
         );
 
-        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + payload_len);
-        buf.put_u8(self.channel.as_u8());
-        buf.put_slice(&(payload_len as u32).to_le_bytes());
-        buf.put_slice(&self.payload);
-        buf.freeze()
+        let length = (payload_len as u32).to_le_bytes();
+        [
+            self.channel.as_u8(),
+            length[0],
+            length[1],
+            length[2],
+            length[3],
+        ]
     }
 
     /// Decode a frame from wire format bytes, copying the payload.

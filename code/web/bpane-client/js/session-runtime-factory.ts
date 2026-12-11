@@ -13,7 +13,7 @@ import { SessionSurfaceRuntime } from './session-surface-runtime.js';
 import { SessionTransportRuntime } from './session-transport-runtime.js';
 import { SessionVideoDecoderRuntime } from './session-video-decoder-runtime.js';
 import { TileCompositor } from './tile-compositor.js';
-import type { SessionResizeSourcePreference } from './bpane-types.js';
+import type { SessionResizeSourcePreference, SessionResizeAlignmentPreference, SessionCaptureSize } from './bpane-types.js';
 
 type SendFrame = (channelId: number, payload: Uint8Array) => void;
 type SendCameraFrame = (payload: Uint8Array) => 'sent' | 'queued' | 'replaced';
@@ -22,9 +22,12 @@ interface SessionRuntimeFactoryOptions {
   audioEnabled: boolean;
   fileTransferEnabled: boolean;
   hiDpi: boolean;
+  captureScale?: number;
+  captureSize?: SessionCaptureSize;
   pingIntervalMs: number;
   renderBackend?: 'auto' | 'canvas2d' | 'webgl2';
   resizeSource?: SessionResizeSourcePreference;
+  resizeAlignment?: SessionResizeAlignmentPreference;
   onCapabilitiesChange?: (capabilities: {
     audio: boolean;
     microphone: boolean;
@@ -40,6 +43,7 @@ export interface SessionRuntimeFactoryContext {
   getInputController(): InputController | null;
   setRemoteSize(width: number, height: number): void;
   onResolutionChange(width: number, height: number): void;
+  onDisplayStateChange?(): void;
   setSessionFlags(flags: number): void;
   setMicrophoneSupported(supported: boolean): void;
   setCameraSupported(supported: boolean): void;
@@ -155,6 +159,7 @@ export class SessionRuntimeFactory {
       container: params.container,
       enabled: params.options.fileTransferEnabled,
       sendFrame: params.context.sendFrame,
+      waitForDrain: () => sendRuntime.whenWritable(),
     });
     const capabilityRuntime = this.deps.createSessionCapabilityRuntime({
       fileTransferOptionEnabled: params.options.fileTransferEnabled,
@@ -201,18 +206,33 @@ export class SessionRuntimeFactory {
         console.error(message, error);
       },
     });
+    const onRenderError = (failure: unknown): void => {
+      const error = failure instanceof Error ? failure : new Error(String(failure));
+      try {
+        params.context.onError(error);
+      } finally {
+        params.context.onDisconnect(`rendering failed: ${error.message}`);
+      }
+    };
+    params.tileCompositor.setRenderErrorHandler?.(onRenderError);
+    params.tileCompositor.setGpuAckHandler?.((payload) => params.context.sendFrame(0x0B, payload));
     const surfaceRuntime = this.deps.createSessionSurfaceRuntime({
       container: params.container,
       tileCompositor: params.tileCompositor,
       hiDpi: params.options.hiDpi,
+      captureScale: params.options.captureScale,
+      captureSize: params.options.captureSize,
       renderBackend: params.options.renderBackend,
       resizeSource: params.options.resizeSource,
+      resizeAlignment: params.options.resizeAlignment,
       onTileCacheMiss: ({ frameSeq, col, row, hash }) => {
         params.context.sendTileCacheMiss(frameSeq, col, row, hash);
       },
+      onRenderError,
       sendResizeRequest: params.context.sendResizeRequest,
       setRemoteSize: params.context.setRemoteSize,
       onResolutionChange: params.context.onResolutionChange,
+      onDisplayStateChange: params.context.onDisplayStateChange,
     });
     const frameRouterRuntime = this.deps.createSessionFrameRouterRuntime({
       tileCompositor: params.tileCompositor,
@@ -249,6 +269,12 @@ export class SessionRuntimeFactory {
       onDisconnect: params.context.onDisconnect,
       onError: params.context.onError,
       onStream: params.context.handleStream,
+      // Cursor and audio frames on their own stream, when the gateway offers
+      // one. A failed read cancels it, and the gateway moves them to the main
+      // stream; the session itself goes on.
+      onUniStream: async (stream) => {
+        await streamReaderRuntime.readStream({ readable: stream });
+      },
       onDatagram: (datagram) => {
         params.stats.recordRx(CH_VIDEO, datagram.byteLength);
         params.stats.videoDatagramsRx += 1;

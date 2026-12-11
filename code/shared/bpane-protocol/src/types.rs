@@ -352,6 +352,11 @@ pub enum ControlMessage {
         width: u16,
         height: u16,
     },
+    /// C->S: the viewer's page was hidden (`hidden: true`) or shown again.
+    /// Gateway->host: no viewer wants the picture (`true`), or one does again.
+    /// A hidden page draws nothing, so its picture can pause; its sound and
+    /// input stay. Tag 0x0D: 0x0A to 0x0C belong to protocol negotiation.
+    ViewerVisibility { hidden: bool },
 }
 
 // ── Input Channel Messages ──────────────────────────────────────────
@@ -469,6 +474,14 @@ impl FileMessage {
 /// - Video tiles → H.264 via the VIDEO channel (only the video region)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TileMessage {
+    /// Experimental GPU batch lease. Only encoded tiles follow; no raw image.
+    GpuBegin { epoch: u64, frame_seq: u32 },
+    /// Receiver applied the complete batch, or rejected it for a fresh snapshot.
+    GpuAck {
+        epoch: u64,
+        frame_seq: u32,
+        rejected: bool,
+    },
     /// Sent once on connect and after resize. Defines the tile grid.
     GridConfig {
         tile_size: u16,
@@ -501,6 +514,20 @@ pub enum TileMessage {
         col: u16,
         row: u16,
         hash: u64,
+        data: Vec<u8>,
+    },
+    /// Consecutive draw commands of one batch (Fill, CacheHit, Qoi, Zstd) in
+    /// one compressed frame. It stands for exactly those commands at its own
+    /// place in the stream: see [`crate::frame::pack_tile_group`]. Only sent to
+    /// a viewer that offered `tile_group=zstd` when it connected; the gateway
+    /// expands it for every other viewer.
+    Group {
+        /// [`crate::frame::TILE_GROUP_ZSTD`]: `data` is one zstd frame.
+        codec: u8,
+        /// Commands inside, at least one.
+        count: u16,
+        /// Bytes `data` decompresses to.
+        raw_len: u32,
         data: Vec<u8>,
     },
     /// Defines the bounding box where H.264 video data is composited.

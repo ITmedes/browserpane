@@ -9,6 +9,7 @@ use super::{ResizeResult, SessionHub, SubscribeError};
 mod lifecycle;
 mod mcp;
 mod ownership;
+mod presence;
 mod telemetry;
 mod termination;
 

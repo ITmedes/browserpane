@@ -887,16 +887,25 @@ All integers little-endian. Max payload 16 MiB. No JSON, no protobuf, no serde.
 | 0x0A | Control | Stream | Bidi | Resize, ping, session, bitrate hints |
 | 0x0B | Tiles | Stream | Bidi | Tile rendering commands and client cache misses |
 
-**Current runtime control message types (9 variants):**
+**Current runtime control message types (10 variants):**
 ResolutionRequest, ResolutionAck, SessionReady, Ping, Pong,
-KeyboardLayoutInfo, BitrateHint, ResolutionLocked, ClientAccessState. The
+KeyboardLayoutInfo, BitrateHint, ResolutionLocked, ClientAccessState, ViewerVisibility. The
 v1 negotiation codec additionally implements ClientHello, ServerSelection, and
 ProtocolReject on the control channel. The gateway consumes these messages and
 never forwards them to the host; browser-side state integration remains #266.
 
-**Tile message types (12 variants):**
+**Tile message types (15 variants):**
 GridConfig, CacheHit, CacheMiss, Fill, Qoi, Zstd, VideoRegion, BatchEnd,
-ScrollCopy, GridOffset, TileDrawMode, ScrollStats.
+ScrollCopy, GridOffset, TileDrawMode, ScrollStats, GpuBegin, GpuAck, Group.
+
+The [Hermes import](docs/HERMES_BROWSER_IMPORT_PLAN.md) adds bounded concurrent
+admission and independent egress lanes. Optional urgent streams carry audio and
+cursor frames with fallback to the main stream. Optional compressed groups are
+expanded before capability filtering for viewers that did not offer them.
+Visibility is tracked per viewer; opt-in picture pausing stops CPU capture only
+when no connected viewer wants the picture. The aggregate loopback presence API
+is not an owner-scoped resource. GPU lease codecs are present, but the separate
+native GPU worker is not shipped or enabled by BrowserPane deployment profiles.
 
 **Video fragment format:**
 ```

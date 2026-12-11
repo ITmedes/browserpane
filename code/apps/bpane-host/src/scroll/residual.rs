@@ -146,9 +146,10 @@ fn analyze_scroll_residual_row_bands(
     grid: &tiles::TileGrid,
     scroll_dy: i16,
     emit_coords: &[tiles::TileCoord],
+    region_top: u16,
+    region_bottom: u16,
 ) -> ScrollResidualCoords {
     let dy = scroll_dy as i32;
-    let screen_h = grid.screen_h as i32;
     let ts = grid.tile_size;
     let mut residual = Vec::with_capacity(emit_coords.len() / 2);
     let mut exposed_strip = Vec::with_capacity((emit_coords.len() / 8).max(1));
@@ -171,7 +172,7 @@ fn analyze_scroll_residual_row_bands(
 
         let shifted_top = y as i32 + dy;
         let shifted_bottom = y as i32 + h as i32 - 1 + dy;
-        if shifted_top < 0 || shifted_bottom >= screen_h {
+        if shifted_top < i32::from(region_top) || shifted_bottom >= i32::from(region_bottom) {
             exposed_strip.extend_from_slice(row_coords);
             residual.extend_from_slice(row_coords);
             let row_area = row_coords
@@ -298,6 +299,7 @@ pub fn tile_matches_shifted_prev(
 /// Build the residual dirty set for a trusted vertical scroll frame.
 /// Compares current pixels against previous shifted by `scroll_dy`;
 /// only mismatches are included.
+#[cfg(test)]
 pub fn analyze_scroll_residual_emit_coords(
     current: &[u8],
     previous: &[u8],
@@ -307,6 +309,36 @@ pub fn analyze_scroll_residual_emit_coords(
     scroll_dy: i16,
     emit_coords: &[tiles::TileCoord],
 ) -> ScrollResidualCoords {
+    analyze_scroll_residual_in_region(
+        current,
+        previous,
+        stride,
+        grid,
+        grid_offset_y,
+        scroll_dy,
+        emit_coords,
+        0,
+        grid.screen_h,
+    )
+}
+
+/// Compare only against pixels actually retained by ScrollCopy. Chrome beyond
+/// the clipped viewport is not a valid source even if its pixels happen to
+/// match newly exposed content (white margins are a common example).
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_scroll_residual_in_region(
+    current: &[u8],
+    previous: &[u8],
+    stride: usize,
+    grid: &tiles::TileGrid,
+    grid_offset_y: u16,
+    scroll_dy: i16,
+    emit_coords: &[tiles::TileCoord],
+    region_top: u16,
+    region_bottom: u16,
+) -> ScrollResidualCoords {
+    let region_top = region_top.min(grid.screen_h);
+    let region_bottom = region_bottom.min(grid.screen_h).max(region_top);
     if scroll_dy == 0 || emit_coords.is_empty() {
         return ScrollResidualCoords {
             residual: emit_coords.to_vec(),
@@ -321,10 +353,7 @@ pub fn analyze_scroll_residual_emit_coords(
             exposed_strip_area_px: 0,
         };
     }
-    if grid_offset_y == 0
-        && grid.tile_size > 0
-        && i32::from(scroll_dy).unsigned_abs() % u32::from(grid.tile_size) == 0
-    {
+    if grid_offset_y == 0 && grid.tile_size > 0 {
         return analyze_scroll_residual_row_bands(
             current,
             previous,
@@ -332,11 +361,12 @@ pub fn analyze_scroll_residual_emit_coords(
             grid,
             scroll_dy,
             emit_coords,
+            region_top,
+            region_bottom,
         );
     }
 
     let dy = scroll_dy as i32;
-    let screen_h = grid.screen_h as i32;
     let mut residual = Vec::with_capacity(emit_coords.len() / 2);
     let mut exposed_strip = Vec::with_capacity((emit_coords.len() / 8).max(1));
     let mut residual_area_px = 0usize;
@@ -349,7 +379,7 @@ pub fn analyze_scroll_residual_emit_coords(
         }
         let shifted_top = rect.y as i32 + dy;
         let shifted_bottom = rect.y as i32 + rect.h as i32 - 1 + dy;
-        if shifted_top < 0 || shifted_bottom >= screen_h {
+        if shifted_top < i32::from(region_top) || shifted_bottom >= i32::from(region_bottom) {
             exposed_strip.push(coord);
             residual.push(coord);
             let rect_area = rect.w as usize * rect.h as usize;
@@ -379,6 +409,7 @@ pub fn analyze_scroll_residual_emit_coords(
     }
 }
 
+#[cfg(test)]
 pub fn build_scroll_residual_emit_coords(
     current: &[u8],
     previous: &[u8],
@@ -426,4 +457,83 @@ pub fn build_scroll_exposed_strip_emit_coords(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod fractional_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_row_band_fast_path_matches_individual_tile_reference() {
+        let grid = tiles::TileGrid::new(97, 145, 32);
+        let coords: Vec<_> = (0..grid.rows)
+            .flat_map(|row| (0..grid.cols).map(move |col| tiles::TileCoord::new(col, row)))
+            .collect();
+        for padding in [0, 7, 64] {
+            let stride = usize::from(grid.screen_w) * 4 + padding;
+            let previous: Vec<_> = (0..stride * usize::from(grid.screen_h))
+                .map(|index| ((index * 29 + index / 97) % 251) as u8)
+                .collect();
+            for dy in [-65i16, -33, -7, -1, 1, 7, 33, 65] {
+                let mut current = previous.clone();
+                for y in 0..usize::from(grid.screen_h) {
+                    let source = y as i32 + i32::from(dy);
+                    if (0..i32::from(grid.screen_h)).contains(&source) {
+                        current[y * stride..(y + 1) * stride].copy_from_slice(
+                            &previous[source as usize * stride..(source as usize + 1) * stride],
+                        );
+                    }
+                }
+                current[47 * stride + 13 * 4] ^= 19;
+                for (top, bottom) in [(0, 145), (17, 134)] {
+                    for truncated in [false, true] {
+                        let current = if truncated {
+                            &current[..current.len() - 23]
+                        } else {
+                            current.as_slice()
+                        };
+                        let actual = analyze_scroll_residual_in_region(
+                            current, &previous, stride, &grid, 0, dy, &coords, top, bottom,
+                        );
+                        let mut expected = ScrollResidualCoords {
+                            residual: Vec::new(),
+                            exposed_strip: Vec::new(),
+                            residual_area_px: 0,
+                            exposed_strip_area_px: 0,
+                        };
+                        for coord in &coords {
+                            let rect = offset_tile_rect_for_emit(*coord, &grid, 0);
+                            let source_top = i32::from(rect.y) + i32::from(dy);
+                            let source_bottom = source_top + i32::from(rect.h);
+                            if source_top < i32::from(top) || source_bottom > i32::from(bottom) {
+                                expected.residual.push(*coord);
+                                expected.exposed_strip.push(*coord);
+                                let area = usize::from(rect.w) * usize::from(rect.h);
+                                expected.residual_area_px += area;
+                                expected.exposed_strip_area_px += area;
+                            } else {
+                                let diff = summarize_shifted_tile_diff(
+                                    current,
+                                    &previous,
+                                    stride,
+                                    usize::from(grid.screen_h),
+                                    &rect,
+                                    dy,
+                                );
+                                if diff.has_changes() {
+                                    expected.residual.push(*coord);
+                                    expected.residual_area_px +=
+                                        diff.changed_area_px(usize::from(rect.w));
+                                }
+                            }
+                        }
+                        assert_eq!(actual.residual, expected.residual);
+                        assert_eq!(actual.exposed_strip, expected.exposed_strip);
+                        assert_eq!(actual.residual_area_px, expected.residual_area_px);
+                        assert_eq!(actual.exposed_strip_area_px, expected.exposed_strip_area_px);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -490,3 +490,41 @@ The source contract for later implementation is this document plus the shared
 catalog. Code and executable tests remain the evidence for current legacy
 behavior; differences must be recorded in the compatibility section rather
 than silently changing this v1 contract.
+
+## Imported browser extensions (Hermes revision d1e5166e9adc)
+
+The [paired import](HERMES_BROWSER_IMPORT_PLAN.md) allocates these previously
+unused identifiers without changing existing frame layouts:
+
+| Channel / registry | ID | Message / layout after tag |
+| --- | --- | --- |
+| Control | `0x0D` | `ViewerVisibility`: `hidden:u8`, exactly 0 or 1 |
+| Tiles | `0x0D` | `GpuBegin`: `version:u8=1`, `epoch:u64>0`, `frame_seq:u32>0` |
+| Tiles | `0x0E` | `GpuAck`: same prefix, `rejected:u8`, exactly 0 or 1 |
+| Tiles | `0x0F` | `Group`: `codec:u8=1`, `count:u16`, `raw_len:u32`, `data_len:u32`, Zstd bytes |
+| Capability | `0x000F` | `gpu_tile_ack`: GPU begin/ACK, experimental; no new native runtime is enabled |
+
+Visibility is viewer-to-gateway presence metadata and is accepted without a
+media capability; it never grants input or ownership. The gateway consumes it,
+and only when pause is enabled sends aggregate visibility to the host. A client
+must not send it as its first legacy frame; the imported client sends a ping
+first when necessary. Old gateways can ignore the added query parameters.
+
+A group holds 1–4096 length-prefixed draw commands (Fill, CacheHit, QOI, Zstd)
+within one batch, with a total raw bound of 16 MiB. Groups cannot nest or carry
+state-changing commands. The gateway forwards a group only for legacy clients
+that offer `tile_group=zstd`; all other clients, including selected-v1 clients,
+receive expanded commands with normal capability checks. This query offer is
+not a new negotiated-v1 capability. Host grouping is off by default.
+
+A viewer offering `urgent_stream=1` may receive cursor/audio on one additional
+server-initiated stream when the gateway's urgent-stream option is enabled.
+Framing and per-viewer checks are unchanged; ordering is per stream, not global.
+Failed/open-timeout/full urgent lanes fall back to the main stream. Main-stream
+failure ends the client session so its caller can reconnect.
+
+GPU leases require paired host, gateway, viewer and the external native worker.
+That worker is not included in this repository's deployment profiles. Retained
+lease support does not qualify GPU operation. A mixed old/new host and gateway
+is also unsupported for the new reserved CacheMiss full-refresh request; deploy
+and roll back matched builds.

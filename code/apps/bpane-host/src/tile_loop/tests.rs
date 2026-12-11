@@ -3,6 +3,28 @@ use crate::capture::ffmpeg::CaptureRegion;
 use crate::cdp_video::{HintRegionKind, PageHintState};
 use crate::tiles;
 
+#[test]
+fn capture_budget_wait_never_adds_delay_after_overrun() {
+    use std::time::Duration;
+    let interval = Duration::from_millis(16);
+    assert_eq!(
+        super::run::capture_budget_wait(interval, Duration::ZERO),
+        interval
+    );
+    assert_eq!(
+        super::run::capture_budget_wait(interval, Duration::from_millis(12)),
+        Duration::from_millis(4)
+    );
+    assert_eq!(
+        super::run::capture_budget_wait(interval, interval),
+        Duration::ZERO
+    );
+    assert_eq!(
+        super::run::capture_budget_wait(interval, Duration::from_millis(120)),
+        Duration::ZERO
+    );
+}
+
 // ── DetectedScrollFrame ─────────────────────────────────────────────
 
 #[test]
@@ -47,6 +69,7 @@ fn cdp_scroll_result_no_scroll() {
 #[test]
 fn classify_result_empty_by_default() {
     let cr = ClassifyResult {
+        work: Default::default(),
         latched_video_tiles: Vec::new(),
         cdp_motion_tiles: 0,
     };
@@ -75,16 +98,6 @@ fn scroll_emit_result_no_scroll() {
     assert!(!result.scroll_residual_fallback_full);
 }
 
-// ── H264Update ──────────────────────────────────────────────────────
-
-#[test]
-fn h264_update_struct_accessible() {
-    let update = super::h264_region::H264Update {
-        tiles_cover_screen: true,
-    };
-    assert!(update.tiles_cover_screen);
-}
-
 // ── should_force_refresh_for_video_hint_drop ───────────────────────
 
 #[test]
@@ -103,6 +116,7 @@ fn force_refresh_when_active_video_hint_disappears() {
             w: 640,
             h: 360,
         }),
+        None,
         &hint,
     ));
 }
@@ -128,7 +142,23 @@ fn no_force_refresh_while_video_hint_still_present() {
             w: 640,
             h: 360,
         }),
+        None,
         &hint,
+    ));
+}
+
+#[test]
+fn idle_video_exit_wakes_until_the_reliable_region_clear_is_emitted() {
+    let hint = PageHintState::default();
+    let emitted = Some(tiles::Rect::new(0, 64, 640, 360));
+    // The encoder region can already be cleared while a previous batch still
+    // owns client pixels. That pending clear must bypass XDamage gating.
+    assert!(super::run::should_force_refresh_for_video_hint_drop(
+        None, emitted, &hint
+    ));
+    // Once the exit batch is emitted, a static page can sleep again.
+    assert!(!super::run::should_force_refresh_for_video_hint_drop(
+        None, None, &hint
     ));
 }
 

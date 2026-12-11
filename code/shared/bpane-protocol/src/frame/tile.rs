@@ -18,12 +18,32 @@ const CACHE_MISS: u8 = 0x09;
 const SCROLL_STATS: u8 = 0x0A;
 const TILE_DRAW_MODE: u8 = 0x0B;
 const ZSTD: u8 = 0x0C;
+const GPU_BEGIN: u8 = 0x0D;
+const GPU_ACK: u8 = 0x0E;
+const GROUP: u8 = 0x0F;
 
 impl TileMessage {
     /// Encode a tile command payload.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         match self {
+            Self::GpuBegin { epoch, frame_seq } => {
+                w.write_u8(GPU_BEGIN);
+                w.write_u8(1);
+                w.write_u64(*epoch);
+                w.write_u32(*frame_seq);
+            }
+            Self::GpuAck {
+                epoch,
+                frame_seq,
+                rejected,
+            } => {
+                w.write_u8(GPU_ACK);
+                w.write_u8(1);
+                w.write_u64(*epoch);
+                w.write_u32(*frame_seq);
+                w.write_bool(*rejected);
+            }
             Self::GridConfig {
                 tile_size,
                 cols,
@@ -82,6 +102,18 @@ impl TileMessage {
                 w.write_u16(*col);
                 w.write_u16(*row);
                 w.write_u64(*hash);
+                w.write_vec_u32(data);
+            }
+            Self::Group {
+                codec,
+                count,
+                raw_len,
+                data,
+            } => {
+                w.write_u8(GROUP);
+                w.write_u8(*codec);
+                w.write_u16(*count);
+                w.write_u32(*raw_len);
                 w.write_vec_u32(data);
             }
             Self::VideoRegion {

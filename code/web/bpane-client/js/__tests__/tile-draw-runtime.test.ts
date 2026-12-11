@@ -22,6 +22,42 @@ function createStats(): TileCompositorRenderStats {
 }
 
 describe('TileDrawRuntime', () => {
+  it.each(['qoi', 'zstd'] as const)('reports %s failures with their batch sequence, including uncached repair tiles', (codec) => {
+    const miss = { draw: vi.fn(() => ({ kind: 'miss' as const, reason: 'size-mismatch' as const })) };
+    const onMiss = vi.fn();
+    const runtime = new TileDrawRuntime({ stats: createStats(), qoiTileRenderer: miss, zstdTileRenderer: miss });
+    runtime.setCacheMissHandler(onMiss);
+    const draw = codec === 'qoi' ? runtime.drawQoi.bind(runtime) : runtime.drawZstd.bind(runtime);
+    draw(2, 7, 0n, new Uint8Array([1]), () => true, 123);
+    expect(onMiss).toHaveBeenCalledWith({ frameSeq: 123, col: 2, row: 7, hash: 0n });
+    expect(runtime.getStats().cacheMisses).toBe(1);
+  });
+
+  it('drops GPU cache references on grid reset, disconnect and renderer changes', () => {
+    const runtime = new TileDrawRuntime({ stats: createStats() });
+    const first = { clearTileCache: vi.fn() };
+    const second = { clearTileCache: vi.fn() };
+    runtime.setWebGLRenderer(first as any);
+    runtime.applyGridConfig({ tileSize: 64, cols: 1, rows: 1, screenW: 64, screenH: 64 });
+    expect(first.clearTileCache).toHaveBeenCalledTimes(1);
+    runtime.setWebGLRenderer(second as any);
+    expect(first.clearTileCache).toHaveBeenCalledTimes(2);
+    runtime.reset();
+    expect(second.clearTileCache).toHaveBeenCalledOnce();
+    runtime.setWebGLRenderer(null);
+    expect(second.clearTileCache).toHaveBeenCalledTimes(2);
+  });
+
+  it('counts reused QOI and Zstd draws without claiming fresh decodes', () => {
+    const runtime = new TileDrawRuntime({
+      stats: createStats(),
+      qoiTileRenderer: { draw: () => ({ kind: 'drawn', redundant: true, decodedBytes: 12 }) },
+      zstdTileRenderer: { draw: () => ({ kind: 'drawn', redundant: true, encodedBytes: 9 }) },
+    });
+    runtime.drawQoi(0, 0, 1n, new Uint8Array(), () => true);
+    runtime.drawZstd(0, 0, 2n, new Uint8Array(), () => true);
+    expect(runtime.getStats()).toMatchObject({ qoiDecodes: 0, zstdDecodes: 0, qoiRedundant: 1, zstdRedundant: 1 });
+  });
   it('resolves offset-aware fill rects and honors draw mode changes', () => {
     const fillTileRenderer = {
       draw: vi.fn(() => ({ kind: 'drawn' as const })),

@@ -118,22 +118,35 @@ fi
 
 validate_browser_local_file_policy "$BPANE_CHROMIUM_POLICY_FILE"
 
-# Clean stale lock files
-rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-
-# Start Xorg with dummy video driver (supports proper xrandr mode switching).
-# -nocursor hides the hardware cursor; we draw the remote cursor in the client.
-# Redirect Xorg stderr to suppress harmless xkbcomp keysym warnings and
-# the _XSERVTransmkdir notice (non-root can't create /tmp/.X11-unix).
-Xorg :99 -noreset -config /etc/X11/xorg-dummy.conf -nocursor 2>/dev/null &
-sleep 1
-
-export DISPLAY=:99
-
-# Set initial resolution via xrandr
-xrandr --newmode "1280x720_60.00" 74.48 1280 1344 1472 1664 720 723 728 748 -hsync +vsync 2>/dev/null || true
-xrandr --addmode DUMMY0 "1280x720_60.00" 2>/dev/null || true
-xrandr --output DUMMY0 --mode "1280x720_60.00" 2>/dev/null || true
+# The display number is 99 unless the supervisor names another one, so that a
+# server this script owns never takes the socket path of an external display.
+BPANE_X11_DISPLAY="${BPANE_X11_DISPLAY:-99}"
+case "$BPANE_X11_DISPLAY" in
+  ''|*[!0-9]*|????*) echo 'BPANE_X11_DISPLAY must be a display number from 0 to 999' >&2; exit 64 ;;
+esac
+export DISPLAY=":${BPANE_X11_DISPLAY}"
+case "${BPANE_X11_BACKEND:-dummy}" in
+  dummy)
+    # Only this backend owns these locks and the Xorg process.
+    rm -f "/tmp/.X${BPANE_X11_DISPLAY}-lock" "/tmp/.X11-unix/X${BPANE_X11_DISPLAY}"
+    Xorg "$DISPLAY" -noreset -config /etc/X11/xorg-dummy.conf -nocursor 2>/dev/null &
+    sleep 1
+    xrandr --newmode "1280x720_60.00" 74.48 1280 1344 1472 1664 720 723 728 748 -hsync +vsync 2>/dev/null || true
+    xrandr --addmode DUMMY0 "1280x720_60.00" 2>/dev/null || true
+    xrandr --output DUMMY0 --mode "1280x720_60.00" 2>/dev/null || true
+    ;;
+  gpu-dummy)
+    # The dedicated GPU display sidecar owns its socket, lock and lifetime.
+    # Never remove those files or launch a second server on its display.
+    ready=0
+    for attempt in $(seq 1 150); do
+      if xdpyinfo -queryExtensions 2>/dev/null | grep -q 'DRI3'; then ready=1; break; fi
+      sleep 0.2
+    done
+    [ "$ready" = 1 ] || { echo 'GPU X11 display is unavailable or lacks DRI3' >&2; exit 1; }
+    ;;
+  *) echo 'BPANE_X11_BACKEND must be dummy or gpu-dummy' >&2; exit 64 ;;
+esac
 # Apply DPI scaling for larger UI (Chromium chrome + web content)
 BPANE_DPI=${BPANE_DPI:-144}
 xrandr --dpi "$BPANE_DPI" 2>/dev/null || true
@@ -454,14 +467,31 @@ chromium_log_filter() {
     >&2
 }
 
+chromium_has_saved_session() {
+  # Preferences alone are not session state: we write them before the first run.
+  # Chromium owns restoration/validation. Do not inspect or rewrite its records.
+  # Its eight-byte file header alone cannot restore any tabs.
+  local session_file
+  for session_file in \
+    "${PROFILE_DIR}/Default/Sessions"/Session_* \
+    "${PROFILE_DIR}/Default/Current Session" \
+    "${PROFILE_DIR}/Default/Last Session"; do
+    if [ -f "$session_file" ] && [ -r "$session_file" ] && \
+       [ "$(wc -c < "$session_file")" -gt 8 ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 launch_chromium() {
   local url="$1"
   local mode="${BPANE_CHROMIUM_SANDBOX_MODE:-auto}"
   # When --app= is in the flags, skip the positional URL to avoid opening a second window.
-  local url_args=("$url")
+  local app_mode=0
   for flag in "${CHROMIUM_FLAGS[@]}"; do
     if [[ "$flag" == --app=* ]]; then
-      url_args=()
+      app_mode=1
       break
     fi
   done
@@ -491,6 +521,13 @@ launch_chromium() {
 
   (
     while true; do
+      # A positional URL is appended to --restore-last-session as another tab.
+      # Recheck on every retry: a fresh first run may have saved its session since
+      # the supervisor started. Never close, deduplicate or replace restored tabs.
+      local url_args=()
+      if [ "$app_mode" = 0 ] && ! chromium_has_saved_session; then
+        url_args=("$url")
+      fi
       if run_chromium_once "$mode" "${CHROMIUM_FLAGS[@]}" "${url_args[@]}"; then
         exit_code=0
       else
@@ -539,7 +576,8 @@ sleep 5
 # Chromium ignores --remote-debugging-address on newer versions and binds CDP
 # to 127.0.0.1 only. Proxy it on a separate port (default 9223) bound to all
 # interfaces so the MCP bridge container can reach it via the Docker network.
-if [ "${BPANE_CHROMIUM_DEBUG_ENABLE:-1}" != "0" ]; then
+# Colocated MCP deployments disable this otherwise unauthenticated extra listener.
+if [ "${BPANE_CHROMIUM_DEBUG_ENABLE:-1}" != "0" ] && [ "${BPANE_CDP_PROXY_ENABLE:-1}" != "0" ]; then
   CDP_PORT="${BPANE_CHROMIUM_DEBUG_PORT:-9222}"
   CDP_PROXY_PORT="${BPANE_CDP_PROXY_PORT:-9223}"
   socat TCP-LISTEN:"${CDP_PROXY_PORT}",fork,bind=0.0.0.0,reuseaddr TCP:127.0.0.1:"${CDP_PORT}" &

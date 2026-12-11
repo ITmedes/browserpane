@@ -65,6 +65,7 @@ describe('NalReassembler', () => {
     expect(result).not.toBeNull();
     expect(result!.data).toEqual(data);
     expect(result!.isKeyframe).toBe(true);
+    expect(result!.nalId).toBe(1);
     expect(result!.tileInfo).toBeNull();
   });
 
@@ -95,6 +96,7 @@ describe('NalReassembler', () => {
     expect(result).not.toBeNull();
     expect(result!.data).toEqual(new Uint8Array([0x00, 0x00, 0x01, 0x65, 0xBB]));
     expect(result!.isKeyframe).toBe(false);
+    expect(result!.nalId).toBe(42);
   });
 
   it('copies retained fragments so reusable stream buffers cannot corrupt them', () => {
@@ -177,6 +179,22 @@ describe('NalReassembler', () => {
     }
     // MAX_PENDING = 32, so oldest should be evicted
     expect(nal.pendingCount).toBeLessThanOrEqual(32);
+    expect(nal.getStats()).toEqual({ completed: 0, incomplete: 1, duplicates: 0 });
+  });
+
+  it('counts whole, abandoned and repeated NAL units', () => {
+    const nal = new NalReassembler();
+    const single = buildDatagram({ nalId: 1, fragSeq: 0, fragTotal: 1, isKeyframe: true, data: new Uint8Array([0x65]) });
+    expect(nal.push(single)).not.toBeNull();
+    // The same keyframe again, as when it also arrived on the reliable stream.
+    expect(nal.push(single)).toBeNull();
+    for (const fragSeq of [0, 1]) {
+      nal.push(buildDatagram({ nalId: 2, fragSeq, fragTotal: 2, isKeyframe: false, data: new Uint8Array([fragSeq]) }));
+    }
+    // Two fragments, the second numbered past the total: complete in count, not in order.
+    nal.push(buildDatagram({ nalId: 3, fragSeq: 0, fragTotal: 2, isKeyframe: false, data: new Uint8Array([0]) }));
+    expect(nal.push(buildDatagram({ nalId: 3, fragSeq: 5, fragTotal: 2, isKeyframe: false, data: new Uint8Array([5]) }))).toBeNull();
+    expect(nal.getStats()).toEqual({ completed: 2, incomplete: 1, duplicates: 1 });
   });
 
   it('parses tile info from single-fragment NAL', () => {

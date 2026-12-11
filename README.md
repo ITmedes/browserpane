@@ -260,6 +260,17 @@ unsupported, downgrade, duplicate, and wrong-order peers receive a fixed typed
 rejection without starting or joining the target runtime. Operators can reverse
 legacy disablement without changing credentials, APIs, or stored resources.
 
+### Imported browser and client improvements
+
+The host, gateway and TypeScript client include the paired
+[Hermes browser improvements](docs/HERMES_BROWSER_IMPORT_PLAN.md): scroll/cache
+repair, bounded video recovery and input release, faster QOI decoding, tile
+predecoding, a WebGL atlas, display controls and renderer fallback. Rebuild and
+upgrade all three together. The import also provides opt-in urgent audio/cursor
+streams, compressed tile groups and hidden-viewer picture pausing; deployment
+defaults remain unchanged. The separate Hermes agent and experimental native GPU
+runtime are not included. GPU-tail mode must remain disabled here.
+
 ## Local Development
 
 ### Recommended: Docker Compose

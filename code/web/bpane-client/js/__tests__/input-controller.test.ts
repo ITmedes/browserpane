@@ -1175,10 +1175,108 @@ describe('InputController shared wire fixtures', () => {
 
     controller.destroy();
 
-    expect(sentFrames).toHaveLength(1);
+    // Teardown releases the key that is still held remotely.
+    expect(sentFrames).toHaveLength(2);
     expect(encodeFrame(sentFrames[0].channelId, sentFrames[0].payload)).toEqual(
       wireFixture('input_key_event_ex'),
     );
+    expect(decodeKeyFrames([sentFrames[1]])[0]).toMatchObject({ keycode: 30, down: false });
+  });
+});
+
+describe('InputController held-key release', () => {
+  beforeEach(() => {
+    setPlatform('Linux x86_64', 'Linux');
+  });
+
+  const downs = (frames: SentFrame[]) => decodeKeyFrames(frames).map(({ keycode, down }) => ({ keycode, down }));
+
+  it('releases every held key once when the window loses focus', () => {
+    const { keyboardTarget, controller, sentFrames } = createController();
+    dispatchKey(keyboardTarget, 'keydown', { code: 'AltLeft', key: 'Alt', altKey: true });
+    dispatchKey(keyboardTarget, 'keydown', { code: 'KeyA', key: 'a', altKey: true });
+    const before = sentFrames.length;
+
+    window.dispatchEvent(new Event('blur'));
+    const released = downs(sentFrames.slice(before));
+    expect(released).toHaveLength(2);
+    expect(released.every(({ down }) => !down)).toBe(true);
+    expect(released.map(({ keycode }) => keycode).sort()).toEqual(
+      downs(sentFrames.slice(0, before)).map(({ keycode }) => keycode).sort(),
+    );
+
+    // Neither a second blur nor the late physical key-ups release again.
+    window.dispatchEvent(new Event('blur'));
+    dispatchKey(keyboardTarget, 'keyup', { code: 'KeyA', key: 'a' });
+    dispatchKey(keyboardTarget, 'keyup', { code: 'AltLeft', key: 'Alt' });
+    expect(sentFrames).toHaveLength(before + 2);
+
+    // The same keys work normally afterwards.
+    dispatchKey(keyboardTarget, 'keydown', { code: 'KeyA', key: 'a' });
+    dispatchKey(keyboardTarget, 'keyup', { code: 'KeyA', key: 'a' });
+    expect(downs(sentFrames.slice(before + 2))).toEqual([
+      { keycode: 30, down: true }, { keycode: 30, down: false },
+    ]);
+    controller.destroy();
+    expect(sentFrames).toHaveLength(before + 4);
+  });
+
+  it('releases held keys when the page is hidden, and not while it stays visible', () => {
+    const { keyboardTarget, controller, sentFrames } = createController();
+    dispatchKey(keyboardTarget, 'keydown', { code: 'ShiftLeft', key: 'Shift', shiftKey: true });
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(sentFrames).toHaveLength(1);
+
+    visibility.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(downs(sentFrames)).toEqual([{ keycode: 42, down: true }, { keycode: 42, down: false }]);
+    visibility.mockRestore();
+    controller.destroy();
+  });
+
+  it('keeps keys held across a canvas click but releases them when focus settles on another control', () => {
+    vi.useFakeTimers();
+    const { keyboardTarget, controller, sentFrames } = createController();
+    const other = document.createElement('select');
+    document.body.appendChild(other);
+    keyboardTarget.focus();
+    dispatchKey(keyboardTarget, 'keydown', { code: 'ShiftLeft', key: 'Shift', shiftKey: true });
+
+    keyboardTarget.blur(); // Focus parks on the body, as during a click on the canvas.
+    vi.runAllTimers();
+    expect(sentFrames).toHaveLength(1);
+
+    keyboardTarget.focus();
+    other.focus();
+    vi.runAllTimers();
+    expect(downs(sentFrames)).toEqual([{ keycode: 42, down: true }, { keycode: 42, down: false }]);
+    controller.destroy();
+  });
+
+  it('releases a materialized Mac Control once when Command+Tab takes the focus away', () => {
+    setPlatform('MacIntel', 'macOS');
+    const { keyboardTarget, controller, sentFrames } = createController();
+    dispatchKey(keyboardTarget, 'keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true });
+    dispatchKey(keyboardTarget, 'keydown', { code: 'KeyA', key: 'a', metaKey: true });
+    const held = downs(sentFrames);
+    expect(held).toEqual([{ keycode: 29, down: true }, { keycode: 30, down: true }]);
+
+    window.dispatchEvent(new Event('blur'));
+    const released = downs(sentFrames.slice(2));
+    expect(released.map(({ keycode }) => keycode).sort()).toEqual([29, 30]);
+    expect(released.every(({ down }) => !down)).toBe(true);
+
+    // The Meta key-up that arrives on return must not release Control a second time,
+    // and a plain key afterwards carries no stale modifier.
+    dispatchKey(keyboardTarget, 'keyup', { code: 'MetaLeft', key: 'Meta' });
+    expect(sentFrames).toHaveLength(4);
+    dispatchKey(keyboardTarget, 'keydown', { code: 'KeyC', key: 'c' });
+    expect(decodeKeyFrames(sentFrames.slice(4)).map(({ keycode, down, modifiers }) => ({ keycode, down, modifiers })))
+      .toEqual([{ keycode: 46, down: true, modifiers: 0 }]);
+    controller.destroy();
   });
 
   it('emits the shared clipboard fixture', () => {

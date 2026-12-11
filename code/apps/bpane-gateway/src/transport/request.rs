@@ -23,6 +23,13 @@ pub(super) struct ValidatedConnectRequest {
     pub session_id: Uuid,
     pub client_role: BrowserClientRole,
     pub transport_policy: SessionTransportPolicy,
+    /// The viewer reads a server-opened unidirectional stream for cursor and
+    /// audio frames (`urgent_stream=1`). Older viewers never ask for it.
+    pub urgent_stream: bool,
+    /// The viewer offered compressed tile groups (`tile_group=zstd`).
+    pub tile_groups: bool,
+    /// The viewer's page was hidden when it connected (`hidden=1`).
+    pub starts_hidden: bool,
 }
 
 pub(super) async fn validate_request_path(
@@ -32,6 +39,9 @@ pub(super) async fn validate_request_path(
     session_store: &SessionStore,
 ) -> Result<ValidatedConnectRequest, RequestValidationError> {
     let client_role = parsed_client_role(path);
+    let urgent_stream = query_flag(path, "urgent_stream");
+    let starts_hidden = query_flag(path, "hidden");
+    let tile_groups = super::tile_group::offers_tile_groups(path);
     match extract_connect_request(path)? {
         ConnectRequest::SessionTicket { ticket } => {
             let claims = connect_ticket_manager
@@ -60,6 +70,9 @@ pub(super) async fn validate_request_path(
                 session_id: claims.session_id,
                 client_role,
                 transport_policy,
+                urgent_stream,
+                tile_groups,
+                starts_hidden,
             })
         }
         ConnectRequest::BearerToken { token, session_id } => {
@@ -83,6 +96,9 @@ pub(super) async fn validate_request_path(
                 session_id,
                 client_role,
                 transport_policy,
+                urgent_stream,
+                tile_groups,
+                starts_hidden,
             })
         }
     }
@@ -165,6 +181,17 @@ fn extract_connect_request(path: &str) -> Result<ConnectRequest, RequestValidati
     let token = bearer_token.ok_or(RequestValidationError::MissingCredential)?;
     let session_id = session_id.ok_or(RequestValidationError::MissingSessionId)?;
     Ok(ConnectRequest::BearerToken { token, session_id })
+}
+
+fn query_flag(path: &str, name: &str) -> bool {
+    path.split('?').nth(1).is_some_and(|query| {
+        query.split('&').any(|param| {
+            param
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('='))
+                == Some("1")
+        })
+    })
 }
 
 fn parsed_client_role(path: &str) -> BrowserClientRole {

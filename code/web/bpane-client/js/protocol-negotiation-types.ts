@@ -15,6 +15,7 @@ export const PROTOCOL_CAPABILITY = {
   fileTransfer: 0x000C,
   extendedKeyboard: 0x000D,
   clientAccessState: 0x000E,
+  gpuTileAck: 0x000F,
 } as const;
 
 export type ProtocolCapability =

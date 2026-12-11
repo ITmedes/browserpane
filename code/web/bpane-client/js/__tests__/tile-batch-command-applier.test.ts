@@ -61,8 +61,8 @@ describe('TileBatchCommandApplier', () => {
     expect(callbacks.setApplyOffsetMode).toHaveBeenCalledWith(false);
     expect(callbacks.drawFill).toHaveBeenCalledWith(1, 2, 0xff332211);
     expect(callbacks.drawCacheHit).toHaveBeenCalledWith(3, 4, 99n, 42);
-    expect(callbacks.drawQoi).toHaveBeenCalledWith(5, 6, 100n, qoiData, 7);
-    expect(callbacks.drawZstd).toHaveBeenCalledWith(7, 8, 101n, zstdData, 7);
+    expect(callbacks.drawQoi).toHaveBeenCalledWith(5, 6, 100n, qoiData, 7, 42);
+    expect(callbacks.drawZstd).toHaveBeenCalledWith(7, 8, 101n, zstdData, 7, 42);
     expect(callbacks.setVideoRegion).toHaveBeenCalledWith({ x: 10, y: 20, w: 30, h: 40 });
   });
 

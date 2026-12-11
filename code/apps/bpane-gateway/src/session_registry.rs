@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::session_control::SessionStore;
 use crate::session_files::{SessionFileRecorder, SessionFileSource};
 use crate::session_hub::{BrowserClientRole, ClientHandle, SessionHub, SessionTerminationReason};
-use crate::session_hub::{SessionConnectionTelemetryRole, SessionTelemetrySnapshot};
+use crate::session_hub::{
+    PresenceCounts, SessionConnectionTelemetryRole, SessionTelemetrySnapshot,
+};
 use crate::workspaces::WorkspaceFileStore;
 
 /// Maps agent socket paths to active SessionHubs.
@@ -20,6 +22,8 @@ pub struct SessionRegistry {
     max_viewers: u32,
     exclusive_browser_owner: bool,
     session_file_recording: Mutex<Option<SessionFileRecordingConfig>>,
+    /// `--pause-hidden-viewers`: see `session_hub/presence.rs`.
+    pause_hidden_viewers: bool,
 }
 
 #[derive(Clone)]
@@ -35,7 +39,28 @@ impl SessionRegistry {
             max_viewers,
             exclusive_browser_owner,
             session_file_recording: Mutex::new(None),
+            pause_hidden_viewers: false,
         }
+    }
+
+    /// Hubs created from now on stop the picture for hidden viewers.
+    pub fn with_hidden_viewer_pause(mut self, enabled: bool) -> Self {
+        self.pause_hidden_viewers = enabled;
+        self
+    }
+
+    /// Connected viewers of every live session, and how many are present.
+    pub async fn viewer_presence(&self) -> PresenceCounts {
+        let hubs: Vec<Arc<SessionHub>> = {
+            let mut hubs = self.hubs.lock().await;
+            Self::prune_inactive_hubs(&mut hubs);
+            hubs.values().cloned().collect()
+        };
+        let mut counts = PresenceCounts::default();
+        for hub in hubs {
+            counts += hub.presence_counts();
+        }
+        counts
     }
 
     pub async fn attach_session_file_recording(
@@ -170,6 +195,7 @@ impl SessionRegistry {
             )
         };
 
+        new_hub.set_hidden_viewer_pause(self.pause_hidden_viewers);
         Ok(self.insert_or_get_live_hub(session_id, new_hub).await)
     }
 
@@ -179,12 +205,13 @@ impl SessionRegistry {
         agent_socket_path: &str,
         client_role: BrowserClientRole,
         record_browser_downloads: bool,
+        starts_hidden: bool,
     ) -> anyhow::Result<(ClientHandle, Arc<SessionHub>)> {
         let (hub, created) = self
             .get_or_create_hub(session_id, agent_socket_path, record_browser_downloads)
             .await?;
         let handle = hub
-            .subscribe_with_role(client_role)
+            .subscribe_with_visibility(client_role, starts_hidden)
             .await
             .map_err(anyhow::Error::from)?;
 
@@ -217,6 +244,7 @@ impl SessionRegistry {
             agent_socket_path,
             BrowserClientRole::Interactive,
             true,
+            false,
         )
         .await
     }

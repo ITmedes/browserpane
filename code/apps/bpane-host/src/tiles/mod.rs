@@ -5,6 +5,8 @@
 //! hash management. The production tile loop lives in main.rs.
 
 pub mod emitter;
+pub mod group;
+mod sent_hash_cache;
 
 use std::time::Instant;
 

@@ -24,6 +24,7 @@ export interface TileGridConfig {
 
 /** A single tile update command from the server. */
 export type TileCommand =
+  | { type: 'gpu-begin'; epoch: bigint; frameSeq: number }
   | { type: 'grid-config'; config: TileGridConfig }
   | { type: 'cache-hit'; col: number; row: number; hash: bigint }
   | { type: 'fill'; col: number; row: number; rgba: number }
@@ -118,24 +119,24 @@ export class TileCache {
 
   /** Store a decoded tile by hash. Evicts oldest if at capacity. */
   set(hash: bigint, tile: CachedTile): void {
-    if (this.cache.has(hash)) {
-      // Update existing — subtract old byte cost, close bitmap, then replace.
-      const old = this.cache.get(hash)!;
+    const incomingBytes = this.tileBytes(tile);
+    const old = this.cache.get(hash);
+    if (old) {
       this.byteSize -= this.tileBytes(old);
-      if ('close' in old && typeof old.close === 'function') {
+      if (old !== tile && 'close' in old && typeof old.close === 'function') {
         old.close();
       }
-      // delete + set to move to end of insertion order
       this.cache.delete(hash);
-      this.cache.set(hash, tile);
-      this.byteSize += this.tileBytes(tile);
+    }
+
+    // An uncacheable tile still belongs to the caller and may be drawn now.
+    // Do not close it or evict the entire cache trying to fit an oversized tile.
+    if (this.maxEntries <= 0 || incomingBytes > this.maxBytes || this.maxBytes <= 0) {
       return;
     }
 
-    // Evict oldest (first in insertion order) while over either limit.
-    // Check byteSize >= maxBytes so that adding the incoming tile does not
-    // push the total above the cap (the new tile's bytes are added after the loop).
-    while (this.cache.size >= this.maxEntries || this.byteSize >= this.maxBytes) {
+    // Account for the incoming tile, including larger replacements and edges.
+    while (this.cache.size >= this.maxEntries || this.byteSize + incomingBytes > this.maxBytes) {
       const oldest = this.cache.keys().next().value;
       if (oldest === undefined) break;
       const old = this.cache.get(oldest);
@@ -150,7 +151,7 @@ export class TileCache {
     }
 
     this.cache.set(hash, tile);
-    this.byteSize += this.tileBytes(tile);
+    this.byteSize += incomingBytes;
   }
 
   /** Number of cached entries. */

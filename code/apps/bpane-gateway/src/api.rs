@@ -120,6 +120,7 @@ mod http_helpers;
 mod identity;
 mod identity_mappings;
 mod mcp_bridge_control;
+mod presence;
 mod projects;
 mod recordings;
 mod resources;
@@ -194,13 +195,17 @@ pub async fn run_api_server(
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!("HTTP API listening on {bind_addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            lifecycle.wait_for_draining().await;
-            tokio::time::sleep(shutdown_readiness_grace).await;
-            info!("HTTP API listener stopped accepting new connections");
-        })
-        .await?;
+    // The peer address lets `/viewer-presence` answer loopback callers only.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        lifecycle.wait_for_draining().await;
+        tokio::time::sleep(shutdown_readiness_grace).await;
+        info!("HTTP API listener stopped accepting new connections");
+    })
+    .await?;
 
     Ok(())
 }

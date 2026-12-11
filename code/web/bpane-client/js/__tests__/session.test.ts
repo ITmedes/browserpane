@@ -17,6 +17,7 @@ import {
   CH_INPUT,
   INPUT_MOUSE_MOVE,
   INPUT_KEY_EVENT_EX,
+  CTRL_VIEWER_VISIBILITY,
 } from '../protocol.js';
 import { AudioController } from '../audio-controller.js';
 import { CameraController } from '../camera-controller.js';
@@ -109,6 +110,7 @@ class MockBidiStream {
 function createMockTransport() {
   const bidiStream = new MockBidiStream();
   const incomingBidi = new MockReadableStream();
+  const incomingUni = new MockReadableStream();
   const datagramReadable = new MockReadableStream();
   let resolveClosed = () => {};
   let rejectClosed = (_error: unknown) => {};
@@ -124,6 +126,9 @@ function createMockTransport() {
     incomingBidirectionalStreams: {
       getReader: () => incomingBidi.getReader(),
     },
+    incomingUnidirectionalStreams: {
+      getReader: () => incomingUni.getReader(),
+    },
     datagrams: {
       readable: {
         getReader: () => datagramReadable.getReader(),
@@ -131,6 +136,7 @@ function createMockTransport() {
     },
     _bidiStream: bidiStream,
     _incomingBidi: incomingBidi,
+    _incomingUni: incomingUni,
     _datagramReadable: datagramReadable,
     _resolveClosed: resolveClosed,
     _rejectClosed: rejectClosed,
@@ -506,7 +512,7 @@ describe('BpaneSession', () => {
       expect(globalThis.WebTransport).toHaveBeenCalledOnce();
       const [url, opts] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
       // URL includes token and a unique nonce to prevent QUIC connection pooling
-      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&_=\d+\.\w+$/);
+      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/);
       expect(opts).toEqual({});
     });
 
@@ -515,7 +521,7 @@ describe('BpaneSession', () => {
       expect(globalThis.WebTransport).toHaveBeenCalledOnce();
       const [url] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
       expect(url).toMatch(
-        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&_=\d+\.\w+$/,
+        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/,
       );
     });
 
@@ -580,7 +586,166 @@ describe('BpaneSession', () => {
     });
   });
 
+  describe('page visibility', () => {
+    let visibility: DocumentVisibilityState = 'visible';
+
+    beforeEach(() => {
+      visibility = 'visible';
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => visibility,
+      });
+    });
+
+    afterEach(() => {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    });
+
+    function setVisibility(next: DocumentVisibilityState): void {
+      visibility = next;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }
+
+    /** Payloads of the visibility messages written so far. */
+    function visibilityFrames(): number[][] {
+      return mockTransport._bidiStream.writable.chunks
+        .filter((chunk) => chunk[0] === CH_CONTROL && chunk[5] === CTRL_VIEWER_VISIBILITY)
+        .map((chunk) => Array.from(chunk.subarray(5)));
+    }
+
+    async function attachStream(): Promise<void> {
+      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
+      await new Promise(r => setTimeout(r, 10));
+    }
+
+    function connectUrl(): string {
+      return (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    }
+
+    it('says when the page is hidden and shown, from the event itself', async () => {
+      await createSession();
+      await attachStream();
+      expect(connectUrl()).not.toContain('hidden=');
+      expect(visibilityFrames()).toEqual([]);
+
+      setVisibility('hidden');
+      setVisibility('hidden');
+      setVisibility('visible');
+      await flushMicrotasks();
+      expect(visibilityFrames()).toEqual([[CTRL_VIEWER_VISIBILITY, 1], [CTRL_VIEWER_VISIBILITY, 0]]);
+    });
+
+    it('connects as hidden when the page is hidden, and says so only on a change', async () => {
+      visibility = 'hidden';
+      await createSession();
+      expect(connectUrl()).toMatch(/&hidden=1&tile_group=zstd&_=/);
+      await attachStream();
+      expect(visibilityFrames()).toEqual([]);
+
+      setVisibility('visible');
+      await flushMicrotasks();
+      expect(visibilityFrames()).toEqual([[CTRL_VIEWER_VISIBILITY, 0]]);
+    });
+
+    it('reports a change between connecting and the stream once the stream is there', async () => {
+      await createSession();
+      setVisibility('hidden');
+      expect(visibilityFrames()).toEqual([]);
+      await attachStream();
+      expect(visibilityFrames()).toEqual([[CTRL_VIEWER_VISIBILITY, 1]]);
+    });
+
+    it('never makes the visibility message its first frame', async () => {
+      // A locked resolution sends no resize request when the stream opens.
+      const { BpaneSession } = await import('../bpane.js');
+      const session = await BpaneSession.connect({
+        container: createContainer(), gatewayUrl: 'https://localhost:4433', token: 'test-token',
+      });
+      vi.spyOn((session as any).surfaceRuntime, 'isResolutionLocked').mockReturnValue(true);
+      await attachStream();
+      expect(mockTransport._bidiStream.writable.chunks).toEqual([]);
+
+      setVisibility('hidden');
+      await flushMicrotasks();
+      const chunks = mockTransport._bidiStream.writable.chunks;
+      expect(chunks.map((chunk) => chunk[5])).toEqual([0x04, CTRL_VIEWER_VISIBILITY]);
+    });
+
+    it('stops listening when the session ends', async () => {
+      const { session } = await createSession();
+      await attachStream();
+      session.disconnect();
+      const written = mockTransport._bidiStream.writable.chunks.length;
+      setVisibility('hidden');
+      await flushMicrotasks();
+      expect(mockTransport._bidiStream.writable.chunks).toHaveLength(written);
+    });
+
+    it('says nothing, and connects as before, with announceVisibility off', async () => {
+      visibility = 'hidden';
+      await createSession({ announceVisibility: false });
+      expect(connectUrl()).not.toContain('hidden=');
+      await attachStream();
+      setVisibility('visible');
+      setVisibility('hidden');
+      await flushMicrotasks();
+      expect(visibilityFrames()).toEqual([]);
+    });
+  });
+
   describe('stream handling', () => {
+    it('reconnects instead of staying connected when the main stream cannot be read', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const onDisconnect = vi.fn();
+      await createSession({ onDisconnect });
+      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
+      await new Promise(r => setTimeout(r, 10));
+
+      // A length no gateway sends: nothing after it can be parsed.
+      mockTransport._bidiStream.readable.pushValue(new Uint8Array([CH_CONTROL, 0xff, 0xff, 0xff, 0xff]));
+
+      await vi.waitFor(() => expect(onDisconnect).toHaveBeenCalledWith('stream read failed'));
+      expect(mockTransport.close).toHaveBeenCalled();
+    });
+
+    it('reads an urgent stream that arrives before the transport is ready', async () => {
+      // A stream queued before the ready promise settles (Chromium delivered
+      // it after, even with delay and loss) is read once the session is up.
+      let ready = () => {};
+      mockTransport.ready = new Promise<void>((resolve) => { ready = resolve; });
+      const urgent = new MockReadableStream();
+      const read = vi.spyOn(urgent.getReader(), 'read');
+      mockTransport._incomingUni.getReader();
+      mockTransport._incomingUni.pushValue(urgent);
+      const connecting = createSession();
+      await new Promise(r => setTimeout(r, 10));
+      expect(read).not.toHaveBeenCalled();
+
+      ready();
+      await connecting;
+
+      // The reader reads only while the session counts as connected.
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+    });
+
+    it('keeps the session and cancels the urgent stream when that stream cannot be read', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const onDisconnect = vi.fn();
+      await createSession({ onDisconnect });
+      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
+      const urgent = new MockReadableStream();
+      const cancel = vi.spyOn(urgent.getReader(), 'cancel');
+      mockTransport._incomingUni.pushValue(urgent);
+      await new Promise(r => setTimeout(r, 10));
+
+      urgent.pushValue(new Uint8Array([CH_CURSOR, 0xff, 0xff, 0xff, 0xff]));
+
+      // Cancelled, the gateway moves cursor and audio frames to the main stream.
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+      expect(onDisconnect).not.toHaveBeenCalled();
+      expect(mockTransport.close).not.toHaveBeenCalled();
+    });
+
     it('sets up send writer on first bidi stream', async () => {
       await createSession();
       // Push a bidi stream
@@ -1357,6 +1522,80 @@ describe('BpaneSession', () => {
   });
 
   describe('hiDpi scaling', () => {
+    it('cleans mounted surfaces if the initial display-state callback throws', async () => {
+      const container = createContainer();
+      await expect(createSession({ container,
+        onDisplayStateChange: () => { throw new Error('caller display failure'); } }))
+        .rejects.toThrow('caller display failure');
+      expect(container.querySelectorAll('canvas')).toHaveLength(0);
+    });
+
+    it('exposes live physical display controls without replacing the session or transport', async () => {
+      vi.useFakeTimers();
+      const onDisplayStateChange = vi.fn();
+      const { session, container } = await createSession({ captureScale: 1.5,
+        captureSize: { width: 1280, height: 720 }, onDisplayStateChange });
+      expect(session.getDisplayState()).toEqual({ captureScale: 1.5, resolutionLocked: false,
+        width: 1280, height: 720 });
+      expect(onDisplayStateChange).toHaveBeenCalledWith(session.getDisplayState());
+      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
+      await flushMicrotasks();
+      const initialCount = getResolutionRequestFrames().length;
+      const transports = vi.mocked(globalThis.WebTransport).mock.calls.length;
+      const canvas = container.querySelector('canvas')!;
+      session.setCaptureScale(2);
+      session.setCaptureSize({ width: 1920, height: 1080 });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(getResolutionRequestFrames()).toHaveLength(initialCount + 1);
+      const latest = getResolutionRequestFrames().at(-1)!;
+      expect(Array.from(latest.slice(5))).toEqual([0x01, 0x80, 0x07, 0x38, 0x04]);
+      expect(container.querySelector('canvas')).toBe(canvas);
+      expect([canvas.width, canvas.height]).toEqual([1920, 1080]);
+      expect(vi.mocked(globalThis.WebTransport).mock.calls).toHaveLength(transports);
+      expect(mockTransport.close).not.toHaveBeenCalled();
+      session.disconnect();
+    });
+
+    it('reports acknowledged dimensions and resize-lock changes while protecting secondary viewers', async () => {
+      vi.useFakeTimers();
+      const onDisplayStateChange = vi.fn();
+      const { session, container } = await createSession({ captureScale: 1,
+        captureSize: { width: 1280, height: 720 }, onDisplayStateChange });
+      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
+      await flushMicrotasks();
+      const injectControl = async (payload: number[]) => {
+        mockTransport._bidiStream.readable.pushValue(encodeFrame(CH_CONTROL, new Uint8Array(payload)));
+        await flushMicrotasks(8);
+      };
+      await injectControl([0x02, 0x50, 0x05, 0x00, 0x03]); // ACK1360×768
+      expect(session.getDisplayState()).toMatchObject({ width: 1360, height: 768 });
+      await injectControl([0x09, 0x02, 0xFF, 0x04, 0xFF, 0x02]); // locked1279×767
+      expect(onDisplayStateChange).toHaveBeenLastCalledWith({ captureScale: 1, resolutionLocked: true,
+        width: 1279, height: 767 });
+      const requests = getResolutionRequestFrames().length;
+      const style = container.style.cssText;
+      session.setCaptureScale(1.5);
+      session.setCaptureSize({ width: 1920, height: 1080 });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(getResolutionRequestFrames()).toHaveLength(requests);
+      expect(session.getDisplayState()).toEqual({ captureScale: 1.5, resolutionLocked: true,
+        width: 1279, height: 767 });
+      expect(container.style.cssText).toBe(style);
+      expect([container.querySelector('canvas')!.width, container.querySelector('canvas')!.height]).toEqual([1279, 767]);
+      await injectControl([0x09, 0x00, 0, 0, 0, 0]);
+      expect(onDisplayStateChange).toHaveBeenLastCalledWith(expect.objectContaining({ resolutionLocked: false }));
+      expect(getResolutionRequestFrames()).toHaveLength(requests + 1);
+      await injectControl([0x02, 0x80, 0x07, 0x38, 0x04]);
+      expect(session.getDisplayState()).toEqual({ captureScale: 1.5, resolutionLocked: false,
+        width: 1920, height: 1080 });
+      const callbacks = onDisplayStateChange.mock.calls.length;
+      session.disconnect();
+      session.setCaptureScale(2);
+      session.setCaptureSize({ width: 800, height: 600 });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(onDisplayStateChange).toHaveBeenCalledTimes(callbacks);
+    });
+
     it('applies devicePixelRatio when hiDpi is true', async () => {
       Object.defineProperty(window, 'devicePixelRatio', { value: 2, configurable: true });
       const { container } = await createSession({ hiDpi: true });

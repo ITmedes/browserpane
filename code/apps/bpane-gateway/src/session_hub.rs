@@ -12,11 +12,14 @@ use crate::session_files::SessionFileRecorder;
 
 mod membership;
 mod policy;
+mod presence;
 mod pump;
 mod refresh;
 mod telemetry;
 mod types;
 
+pub(crate) use self::presence::is_picture_frame;
+pub use self::presence::{PresenceCounts, ViewerPresence};
 #[cfg(test)]
 pub use self::telemetry::SessionConnectionTelemetry;
 pub use self::telemetry::{SessionConnectionTelemetryRole, SessionTelemetrySnapshot};
@@ -24,8 +27,11 @@ pub use self::types::{
     BrowserClientRole, ClientHandle, ResizeResult, SessionTerminationReason, SubscribeError,
 };
 
-/// Broadcast channel capacity. At 30fps, 1024 frames is ~34 seconds of buffer.
-const BROADCAST_CAPACITY: usize = 1024;
+/// Broadcast channel capacity, in frames of any kind. A viewer whose task has
+/// not taken this many is closed for a snapshot reconnect. It is not smaller
+/// than a viewer's reliable queue, so that two unacknowledged GPU tile batches
+/// (up to 1030 frames) written in one burst are judged by that queue's bound.
+pub(crate) const BROADCAST_CAPACITY: usize = 2048;
 
 /// Central fan-out/merge coordinator for a single host agent session.
 ///
@@ -37,6 +43,7 @@ pub struct SessionHub {
     to_agent: mpsc::Sender<Frame>,
     max_viewers: u32,
     exclusive_browser_owner: bool,
+    gpu_single_viewer: bool,
     current_resolution: Arc<Mutex<(u16, u16)>>,
     connected_clients: Mutex<Vec<u64>>,
     client_roles: RwLock<HashMap<u64, BrowserClientRole>>,
@@ -48,7 +55,7 @@ pub struct SessionHub {
     owner_id: AtomicU64,
     active: Arc<AtomicBool>,
     cached_session_ready: Arc<Mutex<Option<Arc<Frame>>>>,
-    cached_keyframe: Arc<Mutex<Option<Arc<Frame>>>>,
+    cached_keyframe: Arc<Mutex<Option<Vec<Arc<Frame>>>>>,
     cached_grid_config: Arc<Mutex<Option<Arc<Frame>>>>,
     /// When true, MCP automation is active for the session.
     mcp_is_owner: AtomicBool,
@@ -71,6 +78,8 @@ pub struct SessionHub {
     egress_send_stream_lock_acquires_total: AtomicU64,
     egress_lagged_receives_total: AtomicU64,
     egress_lagged_frames_total: AtomicU64,
+    /// What each viewer said about its page; see `presence.rs`.
+    presence: presence::PresenceState,
     _relay_handle: tokio::task::JoinHandle<()>,
     _pump_handle: tokio::task::JoinHandle<()>,
 }
@@ -104,7 +113,7 @@ impl SessionHub {
         let (broadcast_tx, _) = broadcast::channel::<Arc<Frame>>(BROADCAST_CAPACITY);
         let current_resolution = Arc::new(Mutex::new((0u16, 0u16)));
         let cached_session_ready: Arc<Mutex<Option<Arc<Frame>>>> = Arc::new(Mutex::new(None));
-        let cached_keyframe: Arc<Mutex<Option<Arc<Frame>>>> = Arc::new(Mutex::new(None));
+        let cached_keyframe = Arc::new(Mutex::new(None));
         let cached_grid_config: Arc<Mutex<Option<Arc<Frame>>>> = Arc::new(Mutex::new(None));
         let active = Arc::new(AtomicBool::new(true));
 
@@ -127,6 +136,7 @@ impl SessionHub {
             max_viewers,
             exclusive_browser_owner,
             current_resolution,
+            gpu_single_viewer: std::env::var("BPANE_GPU_TAIL").as_deref() == Ok("1"),
             connected_clients: Mutex::new(Vec::new()),
             client_roles: RwLock::new(HashMap::new()),
             client_control_txs: Mutex::new(HashMap::new()),
@@ -155,17 +165,48 @@ impl SessionHub {
             egress_send_stream_lock_acquires_total: AtomicU64::new(0),
             egress_lagged_receives_total: AtomicU64::new(0),
             egress_lagged_frames_total: AtomicU64::new(0),
+            presence: presence::PresenceState::default(),
             _relay_handle: relay_handle,
             _pump_handle: pump_handle,
         })
     }
 
     /// Subscribe a new client with an explicit runtime role.
+    #[cfg(test)]
     pub async fn subscribe_with_role(
         &self,
         client_role: BrowserClientRole,
     ) -> Result<ClientHandle, SubscribeError> {
-        membership::subscribe(self, client_role).await
+        membership::subscribe(self, client_role, false).await
+    }
+
+    /// Subscribe a client whose page may already be hidden (`hidden=1`).
+    pub async fn subscribe_with_visibility(
+        &self,
+        client_role: BrowserClientRole,
+        hidden: bool,
+    ) -> Result<ClientHandle, SubscribeError> {
+        membership::subscribe(self, client_role, hidden).await
+    }
+
+    /// Turns the hidden-viewer pause on or off for viewers that join later.
+    pub fn set_hidden_viewer_pause(&self, enabled: bool) {
+        presence::set_pause_enabled(self, enabled);
+    }
+
+    /// Whether hidden viewers get no picture and the host pauses without them.
+    pub fn pauses_hidden_viewers(&self) -> bool {
+        presence::pause_enabled(self)
+    }
+
+    /// A viewer said its page was hidden or shown again.
+    pub async fn set_viewer_hidden(&self, client_id: u64, hidden: bool) {
+        presence::set_viewer_hidden(self, client_id, hidden).await;
+    }
+
+    /// Connected viewers, and how many of them are visible or audible.
+    pub fn presence_counts(&self) -> PresenceCounts {
+        presence::counts(self)
     }
 
     #[cfg(test)]
@@ -206,7 +247,12 @@ impl SessionHub {
     /// Send CacheMiss for every tile in the grid to trigger a full refresh.
     /// The host will resend all tiles, which get broadcast to all subscribers.
     async fn request_full_refresh(&self) -> u64 {
-        refresh::request_full_refresh(&self.cached_grid_config, &self.to_agent).await
+        refresh::request_full_refresh(
+            &self.cached_grid_config,
+            &self.to_agent,
+            self.gpu_single_viewer,
+        )
+        .await
     }
 
     /// Register MCP automation as active for this session.

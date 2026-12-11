@@ -23,6 +23,10 @@ export class TileMessageParser {
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
 
     switch (payload[0]) {
+      case 0x0D:
+        if (payload.length !== 14 || payload[1] !== 1 || view.getBigUint64(2, true) === 0n
+          || view.getUint32(10, true) === 0) return null;
+        return { type: 'gpu-begin', epoch: view.getBigUint64(2, true), frameSeq: view.getUint32(10, true) };
       case TILE_GRID_CONFIG:
         return TileMessageParser.parseGridConfig(payload, view);
       case TILE_CACHE_HIT:

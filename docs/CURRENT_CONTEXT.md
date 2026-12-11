@@ -13,6 +13,15 @@ This is the first local document to read when starting a clean BrowserPane
 session. It records current product decisions, delivery order, and repository
 state. Detailed requirements remain in the linked domain and plan documents.
 
+## Local Browser Import
+
+The user-requested `integration/hermes-browser-protocol` branch imports the
+host/gateway/client patch series from Hermes revision `d1e5166e9adc` on base
+`91e0e1b0c772`. See [the import plan](HERMES_BROWSER_IMPORT_PLAN.md) and
+[patch manifest](HERMES_BROWSER_IMPORT.json). It retains the platform, excludes
+Hermes automation and native GPU deployment, and does not close #175 or change
+the ordered roadmap. The notes below describe the canonical pre-import baseline.
+
 ## Current Baseline
 
 - Canonical base: `main` includes structured Compose evidence PR #288 at

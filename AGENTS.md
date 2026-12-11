@@ -277,6 +277,15 @@ Current product shape:
 
 ## Protocol and media facts
 
+- Browser/client improvements imported from the Hermes fork are pinned in
+  `docs/HERMES_BROWSER_IMPORT.json`; compatibility, options and qualification
+  limits live in `docs/HERMES_BROWSER_IMPORT_PLAN.md`.
+- Upgrade host, gateway and client together. Urgent streams, compressed tile
+  groups and hidden-viewer picture pause are opt-in. The imported GPU-tail
+  bridge is disabled; the required external native worker/driver is not shipped.
+- `/viewer-presence` is an aggregate loopback-only diagnostic; never expose it
+  through a colocated public reverse proxy.
+
 - `CH_VIDEO` is server-to-client datagram H.264 ROI video.
 - `CH_TILES` is reliable tile rendering and is the primary visual path for UI/text.
 - Desktop audio out uses codec-tagged frames; the compose stack currently defaults to Opus.

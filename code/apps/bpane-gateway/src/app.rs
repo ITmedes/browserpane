@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::lifecycle::GatewayLifecycle;
 use crate::metrics::GatewayMetrics;
 use crate::readiness::GatewayReadiness;
-use crate::transport::{TransportServer, TransportServerConfig};
+use crate::transport::{QuicLinkSettings, TransportServer, TransportServerConfig};
 use crate::worker_runtime_control::WorkerRuntimeControl;
 use crate::workspaces::WorkspaceFileStore;
 
@@ -37,6 +37,7 @@ pub(crate) struct GatewayApp {
 impl GatewayApp {
     pub(crate) async fn build(config: Config) -> anyhow::Result<Self> {
         validate_operational_timeouts(&config)?;
+        let quic_link = quic_link_settings(&config)?;
         let browser_context_import = build_browser_context_import_service(&config)?;
         let lifecycle = Arc::new(GatewayLifecycle::new());
         let auth_services = AuthServices::build(&config).await?;
@@ -111,6 +112,7 @@ impl GatewayApp {
         let transport_server = TransportServer::new(TransportServerConfig {
             bind_addr,
             identity,
+            quic_link,
             session_manager: session_manager.clone(),
             auth_validator: auth_services.auth_validator.clone(),
             connect_ticket_manager: auth_services.connect_ticket_manager.clone(),
@@ -278,6 +280,18 @@ fn validate_operational_timeouts(config: &Config) -> anyhow::Result<()> {
         bail!("--shutdown-readiness-grace-secs must be less than --shutdown-drain-timeout-secs");
     }
     Ok(())
+}
+
+fn quic_link_settings(config: &Config) -> anyhow::Result<QuicLinkSettings> {
+    let settings = QuicLinkSettings {
+        congestion: config.gateway.quic_congestion,
+        initial_window: config.gateway.quic_initial_window,
+        urgent_stream: config.gateway.quic_urgent_stream,
+    };
+    settings
+        .validate()
+        .map_err(|error| anyhow!("--quic-initial-window: {error}"))?;
+    Ok(settings)
 }
 
 fn build_browser_context_import_service(

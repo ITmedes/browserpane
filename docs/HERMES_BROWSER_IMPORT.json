@@ -1,0 +1,219 @@
+{
+  "source": "https://github.com/grattis-digital/browserpane-hermes",
+  "revision": "d1e5166e9adc7112f3258b5fabf821659147f877",
+  "base": "91e0e1b0c772f8ac333b9ccd6fa09ea35b2673e3",
+  "patches": [
+    {
+      "path": "patches/0001-capture-scheduling.patch",
+      "sha256": "7e348d0c3cc0d8db0559720a41d489403c8ad89c15c0024f2fa3cce6adc119e5"
+    },
+    {
+      "path": "patches/0002-tile-cache-transport.patch",
+      "sha256": "5a6b01ae8972fc10fb03d6cf8e5078b402e8f566d3fa8521e395fa549fab82be"
+    },
+    {
+      "path": "patches/0003-client-rendering.patch",
+      "sha256": "2f2efcdf19a6844425beb6a8bc3fd7835d71dd1edd0cea2a0e7406bcca5cd7d6"
+    },
+    {
+      "path": "patches/0004-capture-diagnostics.patch",
+      "sha256": "296b423510c790cfbd0923fbeaa4c8d8947c15052c90326d1962119f12ef56dd"
+    },
+    {
+      "path": "patches/0005-scroll-memory-locality.patch",
+      "sha256": "bc1c9b31b1977e896f463842c1a33728d5e5d402a753a232a961f4e4827155ea"
+    },
+    {
+      "path": "patches/0006-video-exit-repair.patch",
+      "sha256": "86ea3ed9db63720000bd8c19a9132fc7cd935f85adb2223364bed2834d41e6ce"
+    },
+    {
+      "path": "patches/0007-scroll-rendering-integrity.patch",
+      "sha256": "d93dd4e03602cb7d87d61da8144eac7214bb68f5df58820035a23369c66e3890"
+    },
+    {
+      "path": "patches/0008-client-scroll-integrity.patch",
+      "sha256": "a0e091b08ff29e99b94907a285bde3479b0c879b5f0f9783f2b9a1a5d8bfc73f"
+    },
+    {
+      "path": "patches/0009-gateway-rendering-integrity.patch",
+      "sha256": "904997feec6fa22bf2baf569cc00fccca7cca597fb60466c72b24843b3a71fb1"
+    },
+    {
+      "path": "patches/0010-exact-subtile-scroll-reuse.patch",
+      "sha256": "6e00bb13a69cecf93f70c9133601ac0de3c464d886ff2198a4967bb0c64ea54e"
+    },
+    {
+      "path": "patches/0011-client-capture-alignment.patch",
+      "sha256": "eb305d8b45e173f23bec79ad6e77ff52f9cff4147cac1ab181179c9299564728"
+    },
+    {
+      "path": "patches/0012-scroll-static-position-repair.patch",
+      "sha256": "ffec6772399cb2aed79b43e3b282e80c4f12e3e6811171495c2b0408231b56bd"
+    },
+    {
+      "path": "patches/0013-exact-dummy-display-modes.patch",
+      "sha256": "d01b40c5c1ff5f0ea4b6895afd3c096eb28bc7ca9264f179c705305080a52858"
+    },
+    {
+      "path": "patches/0014-client-display-controls.patch",
+      "sha256": "a04bc43db501f38dbbcb69cc6bdbc427814dab3624bc5894b44443c026fd9ee1"
+    },
+    {
+      "path": "patches/0015-private-control-listeners.patch",
+      "sha256": "a75cf58545d7befabc7e2f3e9e8fe3e2515d7e1d612abf85bd2d6a616ecf52d8"
+    },
+    {
+      "path": "patches/0016-restore-window-state-after-resize-failure.patch",
+      "sha256": "b7ace35070349f60ae91dff1da2df43c41473016cb3f0333cc8ad5cc584cb5cd"
+    },
+    {
+      "path": "patches/0017-browser-owned-window-resize.patch",
+      "sha256": "0e5c371c870f36028a0972707e4a74fcc356755fe0173c2189662af2d524734b"
+    },
+    {
+      "path": "patches/0018-drawable-renderer-fallback.patch",
+      "sha256": "c8648e47dee14aead932a3a16100ccc94e82aa72df19976b320089c95de19c07"
+    },
+    {
+      "path": "patches/0019-virtual-display-backend.patch",
+      "sha256": "e315d11d8028de5e71376a2e95563290b4529e661c96f6efe8be7ef244649aeb"
+    },
+    {
+      "path": "patches/0020-external-x11-startup.patch",
+      "sha256": "a2ba46033cc85bfb920d00258800d86c7c6f86acf56daa629498b2a321874043"
+    },
+    {
+      "path": "patches/0021-restore-session-without-extra-tab.patch",
+      "sha256": "ac97e0cc3ef1873537cc7411fdf5594e2ba74824bfaabef071d7f128b5a9364c"
+    },
+    {
+      "path": "patches/0022-deterministic-token-retry-tests.patch",
+      "sha256": "a83c7bde750a65ec854e13d8cb57fccf2a5e594dd4882e90aa0bf7fb4ec0423f"
+    },
+    {
+      "path": "patches/0023-experimental-sparse-damage-readback.patch",
+      "sha256": "ee8fd92a36fe4cb22a26ed1ac8bc54058ba0033e70f14a8a71b0a95a5415818b"
+    },
+    {
+      "path": "patches/0024-retain-pointer-drag-until-release.patch",
+      "sha256": "9113907d868e562d9f14989bb7d8dcf906323125a323fe8828a9688288d6ede1"
+    },
+    {
+      "path": "patches/0025-damage-directed-classification.patch",
+      "sha256": "cd75df6b4fd7913782dcfef82ceb79bb0684b0a35778c814e4e5ca79910d16f2"
+    },
+    {
+      "path": "patches/0026-deliver-trailing-pointer-motion.patch",
+      "sha256": "b006c046ffbd6dd28a3e3526002898f881655cedcec6e265393a83a89b493d5f"
+    },
+    {
+      "path": "patches/0027-experimental-gpu-tail-integration.patch",
+      "sha256": "241f001de764f6c60f3ab5a4e549259370da57544b4054bc5ee83cfe96e7001d"
+    },
+    {
+      "path": "patches/0028-experimental-gpu-video.patch",
+      "sha256": "68559084bf23ef296b4a774bfc5ac834f950f216636ec5d57d45a814c5f204a3"
+    },
+    {
+      "path": "patches/0029-independent-gpu-video-cadence.patch",
+      "sha256": "36cbda673038dffd2dadc47e00dcc37b91e26a1175119c903a450443eaae4349"
+    },
+    {
+      "path": "patches/0030-video-stability-and-delivery.patch",
+      "sha256": "e5c4b949158f1a7c50ff168a61e4f01f7121d4099aa7f956c74b3ba9ccdf258a"
+    },
+    {
+      "path": "patches/0031-bounded-video-burst-presentation.patch",
+      "sha256": "7498756e35916cbacd968d64cb2e3ae008a496b3afdf1d2d3ee971acff2bcbd9"
+    },
+    {
+      "path": "patches/0032-local-presentation-damage.patch",
+      "sha256": "d853519c9a659a6bf57ae76aff4fa390b022c6360e6538893806f67654e9a5f5"
+    },
+    {
+      "path": "patches/0033-viewer-input-release-and-backpressure.patch",
+      "sha256": "c685e7c208ba77f411418c1fe628c00fd1bcdc268cf36ee5fec87285d4d2034e"
+    },
+    {
+      "path": "patches/0034-viewer-video-sequence-gating.patch",
+      "sha256": "66a3da7859b502641c03f42927b37f38c4b12e5b00d99ff9aa10a4f8174a4076"
+    },
+    {
+      "path": "patches/0035-viewer-local-pointer-priority.patch",
+      "sha256": "c468840e97bc507442c3f61d534a844c33b61720168559f2091e1b754258ce98"
+    },
+    {
+      "path": "patches/0036-host-bounded-recovery-and-idle-cost.patch",
+      "sha256": "f7e60544747889b67de389e3fe1a73c1ec696f0bb46aa704b2725c06b5b68f54"
+    },
+    {
+      "path": "patches/0037-gateway-shared-frames-and-input-release.patch",
+      "sha256": "fa6a4f3a4c2102b7455ca49787344b76f33599fa1af4f00f7df944093986e7b4"
+    },
+    {
+      "path": "patches/0038-gateway-concurrent-connection-admission.patch",
+      "sha256": "de7443fcc0d7320b296859e9fe24cd27b817f960408c1da46d4e9a4a5d5bf7e0"
+    },
+    {
+      "path": "patches/0039-viewer-gpu-ack-per-batch.patch",
+      "sha256": "4e6170f323d0eeab8338b3b00d697f2c20ccec9061b150a5126b9d4d7399075a"
+    },
+    {
+      "path": "patches/0040-gateway-queue-two-gpu-tile-batches.patch",
+      "sha256": "48bb562c84b57f212539393966f641ca6b337ec9d1ba21a9e33fbe2bafa6cc38"
+    },
+    {
+      "path": "patches/0041-selectable-dummy-display-number.patch",
+      "sha256": "8c50f2c4b5bff11e0055e01c2b425c0f43563c43b30cd10aab9c67d582be72d5"
+    },
+    {
+      "path": "patches/0042-viewer-qoi-word-decoder.patch",
+      "sha256": "0eae58e807eea92481d731f825d0a001f37ed6a7ca5ffb8cf1251b6ed1997b5c"
+    },
+    {
+      "path": "patches/0043-viewer-decode-tiles-ahead.patch",
+      "sha256": "3508388e33f96c53452ac0395b97c6ef8e39a190a2dd7fbd5c5d6beeef6f85fe"
+    },
+    {
+      "path": "patches/0044-viewer-webgl-tile-atlas.patch",
+      "sha256": "0298ec08b8e0ee0420373c3a1b9f47b9a849a6bee3b4b37f93583c962313dbf2"
+    },
+    {
+      "path": "patches/0045-gateway-quic-link-settings-and-benchmark.patch",
+      "sha256": "1142cfca0626ffabc9388bf78d06dc8c636935d7ead95fb339bd1d8e9a68edea"
+    },
+    {
+      "path": "patches/0046-urgent-stream-for-cursor-and-audio.patch",
+      "sha256": "54955a4b6b19bb28096c64a2c3cc188cb8b4c817c448eb40caec590a1202943f"
+    },
+    {
+      "path": "patches/0048-opt-in-compressed-tile-groups.patch",
+      "sha256": "7cf56044adb06a3341a510d2e31515d0d6bf0d5c392f77d7259be1f58e62b163"
+    },
+    {
+      "path": "patches/0049-tile-groups-leave-dense-tiles-out.patch",
+      "sha256": "42399849747179c9cb043ae42fff131b9768bb2a4c4b566c464f2c5663dd1837"
+    },
+    {
+      "path": "patches/0052-urgent-stream-falls-back-to-the-main-stream.patch",
+      "sha256": "f7f2d22b364ecdc19920286e9aa64426f613ac81c9f4d53f1ede55a6c8d5b84a"
+    },
+    {
+      "path": "patches/0053-viewer-visibility-pauses-the-picture.patch",
+      "sha256": "52dca2db38e18e4049c177e35d71d3268ec9e31cd06a2ce6fc44046cda184e20"
+    },
+    {
+      "path": "patches/0054-host-pauses-capture-while-no-viewer-sees.patch",
+      "sha256": "d13d438690ec95c24208827046275d08bc7446ad540b911fda34fb2ef6a97d9a"
+    },
+    {
+      "path": "patches/0057-video-hint-follows-the-active-tab-and-the-worker-frame-size.patch",
+      "sha256": "6c125b0ad9a4271d36df883a3ccc8d86d89bef1f6f2bbfcf5f221e7a6e90fa3f"
+    },
+    {
+      "path": "patches/0058-viewer-counts-why-video-was-dropped.patch",
+      "sha256": "eb0ecf273cbca99a6f2d6f15b731455505801b3ab456c5df170ddc4b41a2d25d"
+    }
+  ]
+}

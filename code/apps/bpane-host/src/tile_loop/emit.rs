@@ -3,6 +3,7 @@
 use tokio::sync::mpsc;
 
 use crate::capture::ffmpeg::CaptureRegion;
+use crate::config::H264Mode;
 use crate::region::extend_dirty_with_tile_bounds;
 use crate::scroll::{has_scroll_region_split, is_content_tile_in_scroll_region};
 use crate::tiles::{self, Rect};
@@ -13,24 +14,28 @@ fn send_tile_batch(
     tile_tx: &mpsc::Sender<bpane_protocol::frame::Frame>,
     mut content_frames: Vec<bpane_protocol::frame::Frame>,
     static_frames: Vec<bpane_protocol::frame::Frame>,
+    grouper: Option<&mut tiles::group::TileGrouper>,
 ) -> bool {
     let batch_end_frame = content_frames.pop();
-    for frame in content_frames {
-        if tile_tx.blocking_send(frame).is_err() {
-            return false;
-        }
+    let mut frames = content_frames;
+    frames.extend(static_frames);
+    frames.extend(batch_end_frame);
+    if let Some(grouper) = grouper {
+        frames = grouper.group(frames);
     }
-    for frame in static_frames {
-        if tile_tx.blocking_send(frame).is_err() {
-            return false;
-        }
-    }
-    if let Some(frame) = batch_end_frame {
+    for frame in frames {
         if tile_tx.blocking_send(frame).is_err() {
             return false;
         }
     }
     true
+}
+
+fn snapshot_tile_coords(grid: &tiles::TileGrid, offset_y: u16) -> Vec<tiles::TileCoord> {
+    let rows = grid.rows + u16::from(offset_y > 0);
+    (0..rows)
+        .flat_map(|row| (0..grid.cols).map(move |col| tiles::TileCoord::new(col, row)))
+        .collect()
 }
 
 fn capture_region_to_rect(region: CaptureRegion) -> Option<Rect> {
@@ -43,10 +48,15 @@ fn capture_region_to_rect(region: CaptureRegion) -> Option<Rect> {
 }
 
 fn effective_video_capture_region(
+    h264_mode: H264Mode,
     committed_video_region: Option<CaptureRegion>,
     cdp_video_region_hint: Option<CaptureRegion>,
 ) -> Option<CaptureRegion> {
-    committed_video_region.or(cdp_video_region_hint)
+    if matches!(h264_mode, H264Mode::Off) {
+        None
+    } else {
+        committed_video_region.or(cdp_video_region_hint)
+    }
 }
 
 fn rect_tile_bounds(
@@ -145,6 +155,14 @@ impl super::TileCaptureThread {
         scroll_thin_mode_frame: bool,
         scroll_thin_repair_frame: bool,
     ) -> bool {
+        // This capture is independent of every previous client canvas/cache.
+        // Include the clipped bottom row when the content grid is offset.
+        let snapshot_prefix = self
+            .emitter
+            .begin_admitted_snapshot(&self.grid, self.grid_offset_y);
+        if snapshot_prefix.is_some() {
+            all_dirty = snapshot_tile_coords(&self.grid, self.grid_offset_y);
+        }
         // Split dirty tiles into static (browser chrome) and content (scrolling
         // viewport). Static tiles are emitted at raw framebuffer positions
         // with a separate hash table that is never shifted, so browser
@@ -159,10 +177,25 @@ impl super::TileCaptureThread {
                 extend_dirty_with_tile_bounds(&mut all_dirty, bounds);
             }
         }
-        let active_video_region =
-            effective_video_capture_region(self.region_committer.active, cdp_video_region_hint)
-                .and_then(capture_region_to_rect);
+        let active_video_region = effective_video_capture_region(
+            self.h264_mode,
+            self.region_committer.active,
+            cdp_video_region_hint,
+        )
+        .and_then(capture_region_to_rect);
         let previous_video_region = self.emitter.current_video_region();
+        let video_region_changed = previous_video_region != active_video_region;
+        if video_region_changed {
+            // This rare ownership handoff paints on one complete offset grid,
+            // like a snapshot, so static/content split edges cannot leave a
+            // gap. Reset both position tables before crossing grids; exact L2
+            // cached tiles remain reusable, avoiding needless re-encoding.
+            all_dirty = self.emitter.invalidate_video_region(
+                &self.grid,
+                self.grid_offset_y,
+                Rect::new(0, 0, self.screen_w, self.screen_h),
+            );
+        }
         if let Some(bounds) = video_region_transition_bounds(
             previous_video_region,
             active_video_region,
@@ -172,13 +205,18 @@ impl super::TileCaptureThread {
         ) {
             extend_dirty_with_tile_bounds(&mut all_dirty, bounds);
         }
-        let use_static_split = has_scroll_region_split(
-            self.last_scroll_region_top,
-            self.last_scroll_region_bottom,
-            self.last_scroll_region_right,
-            self.screen_h,
-            self.screen_w,
-        );
+        // A snapshot paints the complete capture on one offset grid. Mixing raw
+        // static rows with shifted content can leave a gap at a split boundary
+        // when offset_y is nonzero. Normal delta frames retain the static split.
+        let use_static_split = snapshot_prefix.is_none()
+            && !video_region_changed
+            && has_scroll_region_split(
+                self.last_scroll_region_top,
+                self.last_scroll_region_bottom,
+                self.last_scroll_region_right,
+                self.screen_h,
+                self.screen_w,
+            );
         let (content_dirty, static_dirty): (Vec<tiles::TileCoord>, Vec<tiles::TileCoord>) =
             if use_static_split {
                 let ts = self.tile_size as u16;
@@ -202,7 +240,7 @@ impl super::TileCaptureThread {
         let static_dirty =
             filter_video_owned_coords(static_dirty, &self.grid, 0, active_video_region);
 
-        let result = self.emitter.emit_frame(
+        let mut result = self.emitter.emit_frame(
             &rgba,
             stride,
             &content_dirty,
@@ -211,6 +249,10 @@ impl super::TileCaptureThread {
             editable_qoi_tile_bounds,
             active_video_region,
         );
+        if let Some(mut prefix) = snapshot_prefix {
+            prefix.append(&mut result.tile_frames);
+            result.tile_frames = prefix;
+        }
 
         // Emit static (chrome) tiles separately with offset_y=0.
         let static_frames = if !static_dirty.is_empty() {
@@ -322,7 +364,12 @@ impl super::TileCaptureThread {
 
         // Send all tile data (content + static) before BatchEnd so the client
         // applies the entire frame in a single batch.
-        send_tile_batch(&self.tile_tx, result.tile_frames, static_frames)
+        send_tile_batch(
+            &self.tile_tx,
+            result.tile_frames,
+            static_frames,
+            self.tile_grouper.as_mut(),
+        )
     }
 }
 
@@ -333,13 +380,14 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::capture::ffmpeg::CaptureRegion;
+    use crate::config::H264Mode;
     use crate::tiles::Rect;
 
     use crate::tiles::{TileCoord, TileGrid};
 
     use super::{
         effective_video_capture_region, filter_video_owned_coords, send_tile_batch,
-        tile_rect_with_offset, video_region_transition_bounds,
+        snapshot_tile_coords, tile_rect_with_offset, video_region_transition_bounds,
     };
 
     #[test]
@@ -355,13 +403,27 @@ mod tests {
             Frame::new(ChannelId::Tiles, vec![5]),
         ];
 
-        assert!(send_tile_batch(&tx, content_frames, static_frames));
+        assert!(send_tile_batch(&tx, content_frames, static_frames, None));
 
         let mut payloads = Vec::new();
         while let Ok(frame) = rx.try_recv() {
             payloads.push(frame.payload);
         }
         assert_eq!(payloads, vec![vec![1], vec![2], vec![4], vec![5], vec![3]]);
+    }
+
+    #[test]
+    fn snapshot_covers_offset_bottom_row_and_entire_screen() {
+        let grid = TileGrid::new(128, 128, 64);
+        assert_eq!(snapshot_tile_coords(&grid, 0).len(), 4);
+        let offset_coords = snapshot_tile_coords(&grid, 17);
+        assert_eq!(offset_coords.len(), 6);
+        assert!(offset_coords.contains(&TileCoord::new(0, 2)));
+        assert!(offset_coords.contains(&TileCoord::new(1, 2)));
+        assert_eq!(
+            tile_rect_with_offset(TileCoord::new(1, 2), &grid, 17),
+            Rect::new(64, 111, 64, 17)
+        );
     }
 
     #[test]
@@ -398,7 +460,7 @@ mod tests {
             h: 64,
         };
         assert_eq!(
-            effective_video_capture_region(Some(committed), Some(hint)),
+            effective_video_capture_region(H264Mode::VideoTiles, Some(committed), Some(hint)),
             Some(committed)
         );
     }
@@ -411,8 +473,32 @@ mod tests {
             w: 128,
             h: 64,
         };
-        assert_eq!(effective_video_capture_region(None, Some(hint)), Some(hint));
-        assert_eq!(effective_video_capture_region(None, None), None);
+        assert_eq!(
+            effective_video_capture_region(H264Mode::VideoTiles, None, Some(hint)),
+            Some(hint)
+        );
+        assert_eq!(
+            effective_video_capture_region(H264Mode::VideoTiles, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn disabled_video_encoder_never_excludes_tiles_from_lossless_capture() {
+        let hint = CaptureRegion {
+            x: 0,
+            y: 64,
+            w: 128,
+            h: 64,
+        };
+        assert_eq!(
+            effective_video_capture_region(H264Mode::Off, None, Some(hint)),
+            None
+        );
+        assert_eq!(
+            effective_video_capture_region(H264Mode::Off, Some(hint), Some(hint)),
+            None
+        );
     }
 
     #[test]

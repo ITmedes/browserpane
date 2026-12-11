@@ -29,6 +29,9 @@ export class SessionSendRuntime {
   private pendingFrames: Uint8Array[] = [];
   private pendingCameraFrame: Uint8Array | null = null;
   private pendingCameraFlushTimer: number | null = null;
+  // Latest pointer position withheld under backpressure; older ones are superseded.
+  private retainedMove: Uint8Array | null = null;
+  private retainedMoveWaiting = false;
 
   constructor(input: SessionSendRuntimeInput) {
     this.isViewerRestricted = input.isViewerRestricted;
@@ -68,6 +71,16 @@ export class SessionSendRuntime {
     this.sendWriter = null;
     this.pendingFrames = [];
     this.pendingCameraFrame = null;
+    this.retainedMove = null;
+  }
+
+  /** Resolves once the transport accepts more data; bulk senders await it per chunk. */
+  async whenWritable(): Promise<void> {
+    const writer = this.sendWriter;
+    if (!writer) return;
+    const desiredSize = writer.desiredSize;
+    if (desiredSize === null || desiredSize > 0) return;
+    try { await writer.ready; } catch { /* a failed stream is reported by the write itself */ }
   }
 
   sendFrame(channelId: number, payload: Uint8Array): void {
@@ -83,8 +96,17 @@ export class SessionSendRuntime {
     }
 
     const desiredSize = this.sendWriter.desiredSize;
-    if (desiredSize !== null && desiredSize <= 0 && channelId === CH_INPUT && payload[0] === INPUT_MOUSE_MOVE) {
-      return;
+    if (channelId === CH_INPUT && payload[0] === INPUT_MOUSE_MOVE) {
+      if (desiredSize !== null && desiredSize <= 0) {
+        // Withhold motion while congested, but keep the newest position: dropping it
+        // would leave the remote pointer and hover state where an older move put them.
+        this.retainedMove = frame;
+        this.scheduleRetainedMove(this.sendWriter);
+        return;
+      }
+      this.retainedMove = null; // This newer position supersedes the withheld one.
+    } else if (channelId === CH_INPUT) {
+      this.writeRetainedMove(this.sendWriter); // Keys, buttons and wheel act at the latest position.
     }
     if (desiredSize !== null && desiredSize <= 0 && channelId === CH_VIDEO_IN && payload.length > 0) {
       return;
@@ -123,6 +145,27 @@ export class SessionSendRuntime {
       this.onWriteError?.('[bpane] camera frame write failed', error);
     });
     return 'sent';
+  }
+
+  private scheduleRetainedMove(writer: WritableStreamDefaultWriter<Uint8Array>): void {
+    if (this.retainedMoveWaiting) return;
+    this.retainedMoveWaiting = true;
+    const flush = (): void => {
+      this.retainedMoveWaiting = false;
+      if (this.sendWriter === writer) this.writeRetainedMove(writer);
+    };
+    // One waiter at a time; `ready` settles when the queue drains or the stream fails.
+    Promise.resolve(writer.ready).then(flush, () => { this.retainedMoveWaiting = false; });
+  }
+
+  private writeRetainedMove(writer: WritableStreamDefaultWriter<Uint8Array>): void {
+    const frame = this.retainedMove;
+    if (!frame) return;
+    this.retainedMove = null;
+    this.recordTx(CH_INPUT, frame.length);
+    writer.write(frame).catch((error) => {
+      this.onWriteError?.('[bpane] sendFrame write failed', error);
+    });
   }
 
   private schedulePendingCameraFlush(delayMs = 40): void {

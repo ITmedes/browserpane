@@ -25,6 +25,7 @@ describe('SessionRuntimeFactory', () => {
       getInputController: vi.fn(() => input),
       setRemoteSize: vi.fn(),
       onResolutionChange: vi.fn(),
+      onDisplayStateChange: vi.fn(),
       setSessionFlags: vi.fn(),
       setMicrophoneSupported: vi.fn(),
       setCameraSupported: vi.fn(),
@@ -124,9 +125,12 @@ describe('SessionRuntimeFactory', () => {
         audioEnabled: true,
         fileTransferEnabled: true,
         hiDpi: false,
+        captureScale: 1.5,
+        captureSize: { width: 1920, height: 1080 },
         pingIntervalMs: 5000,
         renderBackend: 'canvas2d',
         resizeSource: 'container',
+        resizeAlignment: { width: 8, height: 2 },
         onCapabilitiesChange,
       },
       context,
@@ -153,6 +157,11 @@ describe('SessionRuntimeFactory', () => {
     expect(captured.surface.tileCompositor).toBe(tileCompositor);
     expect(captured.surface.renderBackend).toBe('canvas2d');
     expect(captured.surface.resizeSource).toBe('container');
+    expect(captured.surface.resizeAlignment).toEqual({ width: 8, height: 2 });
+    expect(captured.surface.captureScale).toBe(1.5);
+    expect(captured.surface.captureSize).toEqual({ width: 1920, height: 1080 });
+    captured.surface.onDisplayStateChange();
+    expect(context.onDisplayStateChange).toHaveBeenCalledOnce();
 
     const framePayload = new Uint8Array([1, 2, 3]);
     captured.audio.sendFrame(7, framePayload);
@@ -210,6 +219,10 @@ describe('SessionRuntimeFactory', () => {
     expect(context.setRemoteSize).toHaveBeenCalledWith(1280, 720);
     expect(context.onResolutionChange).toHaveBeenCalledWith(1280, 720);
 
+    captured.surface.onRenderError(new Error('GPU context lost'));
+    expect(context.onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'GPU context lost' }));
+    expect(context.onDisconnect).toHaveBeenCalledWith('rendering failed: GPU context lost');
+
     captured.frameRouter.handleVideoFrame(framePayload);
     captured.frameRouter.handleCursorUpdate(framePayload);
     captured.frameRouter.handleClipboardUpdate(framePayload);
@@ -232,6 +245,9 @@ describe('SessionRuntimeFactory', () => {
 
     const bidiStream = {} as WebTransportBidirectionalStream;
     await captured.transport.onStream(bidiStream);
+    const uniStream = {} as ReadableStream<Uint8Array>;
+    await captured.transport.onUniStream(uniStream);
+    expect(streamReaderRuntime.readStream).toHaveBeenCalledWith({ readable: uniStream });
     captured.transport.onDatagram(framePayload);
     captured.transport.onConnect();
     captured.transport.onDisconnect('closed');

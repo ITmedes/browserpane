@@ -24,6 +24,16 @@ import {
 } from './render/tile-draw-runtime.js';
 import { ZstdTileRenderer } from './render/zstd-tile-renderer.js';
 import type { WebGLTileRenderer } from './webgl-compositor.js';
+import { GpuFrameAck } from './render/gpu-frame-ack.js';
+import { TilePredecoder, type TilePredecodeScheduler } from './render/tile-predecoder.js';
+import type { DecodedQoi } from './qoi.js';
+
+export interface TileCompositorOptions {
+  /** Task scheduler for decoding tiles ahead of their batch; null decodes only while applying. */
+  predecodeScheduler?: TilePredecodeScheduler | null;
+}
+
+const SNAPSHOT_RECOVERY_TIMEOUT_MS = 5000;
 
 export interface CompositorStats extends TileCompositorRenderStats {
   batchesProcessed: number;
@@ -36,11 +46,24 @@ export interface CompositorStats extends TileCompositorRenderStats {
 }
 
 export class TileCompositor {
+  private readonly gpuAck = new GpuFrameAck();
+  public setGpuAckHandler(handler: ((payload: Uint8Array) => void) | null): void {
+    this.gpuAck.setSender(handler);
+  }
   private videoRegion: { x: number; y: number; w: number; h: number } | null = null;
   private pendingCommands: TileCommand[] = [];
   private readonly tileBatchCommandApplier: TileBatchCommandApplier;
-  private readonly tileBatchSequencer = new TileBatchSequencer();
+  private onRenderError: ((error: unknown) => void) | null = null;
+  private onVideoRegionChange: (() => void) | null = null;
+  private onCacheMiss: ((event: CacheMissEvent) => void) | null = null;
+  private awaitingSnapshot = false;
+  private snapshotRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly tileBatchSequencer = new TileBatchSequencer((error) => {
+    this.cancelSnapshotRecoveryTimer();
+    this.onRenderError?.(error);
+  });
   private readonly tileDrawRuntime: TileDrawRuntime;
+  private readonly predecoder: TilePredecoder | null;
 
   stats: CompositorStats = {
     fills: 0,
@@ -69,6 +92,7 @@ export class TileCompositor {
     qoiTileRenderer: QoiTileRenderer = new QoiTileRenderer(),
     zstdTileRenderer: ZstdTileRenderer = new ZstdTileRenderer(),
     canvasScrollCopyRenderer: CanvasScrollCopyRenderer = new CanvasScrollCopyRenderer(),
+    options: TileCompositorOptions = {},
   ) {
     this.tileDrawRuntime = new TileDrawRuntime({
       cache,
@@ -79,6 +103,10 @@ export class TileCompositor {
       zstdTileRenderer,
       canvasScrollCopyRenderer,
     });
+    this.predecoder = options.predecodeScheduler === null
+      ? null
+      : new TilePredecoder(this.tileDrawRuntime.getPayloadDecoders(), options.predecodeScheduler);
+    this.tileDrawRuntime.setCacheMissHandler((event) => this.requestSnapshotRecovery(event));
     this.tileBatchCommandApplier = new TileBatchCommandApplier({
       applyScrollCopy: (dx, dy, regionTop, regionBottom, regionRight) => {
         this.tileDrawRuntime.applyScrollCopy(dx, dy, regionTop, regionBottom, regionRight);
@@ -90,7 +118,7 @@ export class TileCompositor {
         this.tileDrawRuntime.setApplyOffsetMode(applyOffset);
       },
       setVideoRegion: (region) => {
-        this.videoRegion = region;
+        this.setVideoRegion(region);
       },
       drawFill: (col, row, rgba) => {
         this.tileDrawRuntime.drawFill(col, row, rgba);
@@ -98,11 +126,13 @@ export class TileCompositor {
       drawCacheHit: (col, row, hash, frameSeq) => {
         this.tileDrawRuntime.drawCacheHit(col, row, hash, frameSeq);
       },
-      drawQoi: (col, row, hash, data, epoch) => {
-        this.tileDrawRuntime.drawQoi(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch));
+      drawQoi: (col, row, hash, data, epoch, frameSeq) => {
+        this.tileDrawRuntime.drawQoi(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch), frameSeq,
+          this.predecoder?.take(data) as DecodedQoi | null | undefined);
       },
-      drawZstd: (col, row, hash, data, epoch) => {
-        this.tileDrawRuntime.drawZstd(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch));
+      drawZstd: (col, row, hash, data, epoch, frameSeq) => {
+        this.tileDrawRuntime.drawZstd(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch), frameSeq,
+          this.predecoder?.take(data) as Uint8Array | null | undefined);
       },
     });
   }
@@ -133,6 +163,19 @@ export class TileCompositor {
     return this.videoRegion;
   }
 
+  /** Notify overlay invalidation when a reliable region transition is applied. */
+  setVideoRegionChangeHandler(handler: (() => void) | null): void {
+    this.onVideoRegionChange = handler;
+  }
+
+  private setVideoRegion(region: { x: number; y: number; w: number; h: number } | null): void {
+    const previous = this.videoRegion;
+    const changed = previous?.x !== region?.x || previous?.y !== region?.y
+      || previous?.w !== region?.w || previous?.h !== region?.h;
+    this.videoRegion = region;
+    if (changed) this.onVideoRegionChange?.();
+  }
+
   /** Access the underlying tile cache. */
   getCache(): TileCache {
     return this.tileDrawRuntime.getCache();
@@ -140,7 +183,38 @@ export class TileCompositor {
 
   /** Register a callback for cache-miss telemetry back to the host. */
   setCacheMissHandler(handler: ((event: CacheMissEvent) => void) | null): void {
-    this.tileDrawRuntime.setCacheMissHandler(handler);
+    this.onCacheMiss = handler;
+    if (!handler) this.cancelSnapshotRecoveryTimer();
+  }
+
+  private requestSnapshotRecovery(event: CacheMissEvent): void {
+    if (this.awaitingSnapshot) return;
+    // Missing pixels are framebuffer history: copying them into another row
+    // makes a later coordinate-only repair insufficient. The paired host
+    // upgrades this report to a complete, fresh GridConfig snapshot.
+    this.awaitingSnapshot = true;
+    this.gpuAck.finish(event.frameSeq, true);
+    if (this.snapshotRecoveryTimer === null) {
+      this.snapshotRecoveryTimer = setTimeout(() => {
+        this.snapshotRecoveryTimer = null;
+        this.awaitingSnapshot = true;
+        this.onRenderError?.(new Error('Tile snapshot recovery timed out'));
+      }, SNAPSHOT_RECOVERY_TIMEOUT_MS);
+    }
+    if (!this.onCacheMiss) throw new Error('Missing tile recovery handler');
+    // If sending fails, the batch sequencer invokes the existing fatal render
+    // callback, which reconnects instead of leaving a permanently frozen page.
+    this.onCacheMiss(event);
+  }
+
+  private cancelSnapshotRecoveryTimer(): void {
+    if (this.snapshotRecoveryTimer !== null) clearTimeout(this.snapshotRecoveryTimer);
+    this.snapshotRecoveryTimer = null;
+  }
+
+  /** Fatal batch errors need a fresh snapshot, not dependent-delta replay. */
+  setRenderErrorHandler(handler: ((error: unknown) => void) | null): void {
+    this.onRenderError = handler;
   }
 
   /** Diagnostic switch to disable retained scroll-copy reuse. */
@@ -162,12 +236,21 @@ export class TileCompositor {
   /** Process a parsed tile command. */
   processCommand(cmd: TileCommand): void {
     switch (cmd.type) {
+      case 'gpu-begin':
+        this.gpuAck.begin(cmd.epoch, cmd.frameSeq);
+        break;
       case 'grid-config':
         // Invalidate any in-flight async decode work and reset drawing state.
         this.tileBatchSequencer.invalidate();
+        this.predecoder?.clear();
+        // The batches it cancels are never drawn, so they are never acknowledged.
+        this.gpuAck.supersede();
+        // GridConfig permits the fresh epoch to render, but is only a header.
+        // Keep the watchdog until its complete batch has actually been applied.
+        this.awaitingSnapshot = false;
         this.pendingCommands = [];
         this.stats.currentPendingCommands = 0;
-        this.videoRegion = null;
+        this.setVideoRegion(null);
         this.tileDrawRuntime.applyGridConfig(cmd.config);
         break;
 
@@ -192,6 +275,10 @@ export class TileCompositor {
         break;
 
       default:
+        // Payloads of a batch that cannot be applied (awaiting a snapshot) are not decoded early.
+        if ((cmd.type === 'qoi' || cmd.type === 'zstd') && !this.awaitingSnapshot) {
+          this.predecoder?.add(cmd.type, cmd.data);
+        }
         this.pendingCommands.push(cmd);
         this.stats.currentPendingCommands = this.pendingCommands.length;
         this.stats.pendingCommandsHighWaterMark = Math.max(
@@ -204,9 +291,13 @@ export class TileCompositor {
 
   /** Reset state (e.g., on disconnect or resize). */
   reset(): void {
+    this.predecoder?.clear();
+    this.gpuAck.reset();
+    this.cancelSnapshotRecoveryTimer();
+    this.awaitingSnapshot = false;
     this.tileBatchSequencer.reset();
     this.tileDrawRuntime.reset();
-    this.videoRegion = null;
+    this.setVideoRegion(null);
     this.pendingCommands = [];
     this.stats.currentPendingCommands = 0;
   }
@@ -214,21 +305,27 @@ export class TileCompositor {
   /** Apply one batch atomically in protocol frame sequence order. */
   private applyBatch(batch: QueuedTileBatch): boolean {
     const { frameSeq, commands, epoch } = batch;
-    if (!this.tileBatchSequencer.isCurrentEpoch(epoch)) {
+    if (!this.tileBatchSequencer.isCurrentEpoch(epoch) || this.awaitingSnapshot) {
+      return false;
+    }
+    if (this.gpuAck.isPending(frameSeq) && !this.tileDrawRuntime.hasOutput()) {
+      this.gpuAck.finish(frameSeq, true);
       return false;
     }
     const completed = this.tileBatchCommandApplier.applyCommands({
       commands,
       frameSeq,
       epoch,
-      shouldContinue: () => this.tileBatchSequencer.isCurrentEpoch(epoch),
+      shouldContinue: () => this.tileBatchSequencer.isCurrentEpoch(epoch) && !this.awaitingSnapshot,
     });
-    if (!completed) {
+    if (!completed || this.awaitingSnapshot) {
       return false;
     }
     if (this.tileBatchSequencer.isCurrentEpoch(epoch)) {
       // Safety: ensure offset mode is restored even if TileDrawMode(true) was missed.
       this.tileDrawRuntime.restoreDefaultDrawMode();
+      this.cancelSnapshotRecoveryTimer();
+      this.gpuAck.finish(frameSeq);
       return true;
     }
     return false;

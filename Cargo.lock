@@ -475,6 +475,7 @@ dependencies = [
  "uuid",
  "wtransport",
  "zip",
+ "zstd",
 ]
 
 [[package]]

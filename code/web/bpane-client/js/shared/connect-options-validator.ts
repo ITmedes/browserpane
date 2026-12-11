@@ -1,4 +1,5 @@
 import { ValidationError } from './errors.js';
+import { validateCaptureScale, validateCaptureSize } from './display-options-validator.js';
 
 interface ConnectOptionsLike {
   container?: unknown;
@@ -6,6 +7,8 @@ interface ConnectOptionsLike {
   accessToken?: unknown;
   connectTicket?: unknown;
   token?: unknown;
+  captureScale?: unknown;
+  captureSize?: unknown;
 }
 
 export class SessionConnectOptionsValidator {
@@ -35,5 +38,7 @@ export class SessionConnectOptionsValidator {
         'BpaneSession.connect requires a non-empty connectTicket, accessToken, or token',
       );
     }
+    validateCaptureScale(options.captureScale);
+    validateCaptureSize(options.captureSize);
   }
 }

@@ -25,6 +25,8 @@ export const CTRL_PING               = 0x04;
 export const CTRL_PONG               = 0x05;
 export const CTRL_KEYBOARD_LAYOUT    = 0x06;
 export const CTRL_BITRATE_HINT       = 0x07;
+// 0x0A to 0x0C are protocol negotiation (protocol-negotiation-codec.ts).
+export const CTRL_VIEWER_VISIBILITY  = 0x0D;
 
 // Input message tags
 export const INPUT_MOUSE_MOVE   = 0x01;

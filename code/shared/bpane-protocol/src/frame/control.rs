@@ -20,6 +20,7 @@ const KEYBOARD_LAYOUT_INFO: u8 = 0x06;
 const BITRATE_HINT: u8 = 0x07;
 const RESOLUTION_LOCKED: u8 = 0x08;
 const CLIENT_ACCESS_STATE: u8 = 0x09;
+const VIEWER_VISIBILITY: u8 = 0x0D;
 
 impl ControlMessage {
     /// Encode a control message payload.
@@ -73,6 +74,10 @@ impl ControlMessage {
                 w.write_u16(*width);
                 w.write_u16(*height);
             }
+            Self::ViewerVisibility { hidden } => {
+                w.write_u8(VIEWER_VISIBILITY);
+                w.write_u8(u8::from(*hidden));
+            }
         }
         w.finish()
     }
@@ -120,6 +125,14 @@ impl ControlMessage {
                 width: r.read_u16()?,
                 height: r.read_u16()?,
             }),
+            VIEWER_VISIBILITY => match r.read_u8()? {
+                0 => Ok(Self::ViewerVisibility { hidden: false }),
+                1 => Ok(Self::ViewerVisibility { hidden: true }),
+                value => Err(FrameError::InvalidFieldValue {
+                    field: "viewer visibility",
+                    value: u64::from(value),
+                }),
+            },
             _ => Err(FrameError::UnknownMessageType {
                 channel: ChannelId::Control.as_u8(),
                 tag,

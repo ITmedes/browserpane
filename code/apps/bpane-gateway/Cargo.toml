@@ -22,7 +22,8 @@ anyhow.workspace = true
 thiserror.workspace = true
 bb8 = "0.9"
 bb8-postgres = "0.9"
-wtransport = "0.7"
+# `quinn` exposes the QUIC transport settings of the viewer link.
+wtransport = { version = "0.7", features = ["quinn"] }
 rustls = { version = "0.23", features = ["ring"] }
 rcgen = "0.13"
 hmac = "0.12"
@@ -46,6 +47,8 @@ uuid = { version = "1", features = ["serde", "v7"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 flate2 = "1"
+# Expands compressed tile groups for viewers that did not offer them.
+zstd = "0.13"
 tar = "0.4"
 zip = { version = "2", default-features = false }
 tempfile = "3"

@@ -32,15 +32,16 @@ impl super::TileCaptureThread {
         }
         if let Some(ref dsf) = detected_scroll_frame {
             if emit_scroll_copy {
-                if dsf.row_shift != 0 {
-                    self.emitter.shift_hashes(dsf.row_shift, self.grid.rows);
-                }
-                self.emitter.zero_exposed_strip(
+                self.emitter.apply_scroll_copy_to_hashes(
+                    &self.grid,
                     dsf.dy,
-                    dsf.region_top,
-                    dsf.region_bottom,
-                    self.tile_size,
                     self.grid_offset_y,
+                    crate::tiles::Rect::new(
+                        0,
+                        dsf.region_top,
+                        dsf.region_right,
+                        dsf.region_bottom.saturating_sub(dsf.region_top),
+                    ),
                 );
                 let scroll_frame = bpane_protocol::TileMessage::ScrollCopy {
                     dx: 0,
@@ -109,8 +110,54 @@ impl super::TileCaptureThread {
         }
 
         // Export cumulative host-side residual telemetry to client.
+        if !self.send_scroll_stats_if_due(self.last_capture) {
+            return ScrollEmitResult {
+                all_dirty: residual.all_dirty,
+                detected_scroll_frame,
+                scroll_residual_ratio: residual.scroll_residual_ratio,
+                scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
+                scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
+                scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
+                scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
+                scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
+                scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
+                scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
+                scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
+            };
+        }
+
+        ScrollEmitResult {
+            all_dirty: residual.all_dirty,
+            detected_scroll_frame,
+            scroll_residual_ratio: residual.scroll_residual_ratio,
+            scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
+            scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
+            scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
+            scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
+            scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
+            scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
+            scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
+            scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
+        }
+    }
+
+    /// Send the cumulative ScrollStats telemetry when the gate allows it: a
+    /// counter changed since the last frame sent and the minimum interval has
+    /// elapsed. Called for every admitted capture and from the idle wait, so
+    /// the latest values still reach viewers once the page settles.
+    ///
+    /// Returns `false` if the tile channel is closed.
+    pub(crate) fn send_scroll_stats_if_due(&mut self, now: std::time::Instant) -> bool {
+        let scroll_stats = self.scroll_stats_message();
+        match self.scroll_stats_gate.take_due(scroll_stats, now) {
+            Some(scroll_stats) => self.tile_tx.blocking_send(scroll_stats.to_frame()).is_ok(),
+            None => true,
+        }
+    }
+
+    fn scroll_stats_message(&self) -> bpane_protocol::TileMessage {
         let to_u32_sat = |v: u64| -> u32 { v.min(u32::MAX as u64) as u32 };
-        let scroll_stats_frame = bpane_protocol::TileMessage::ScrollStats {
+        bpane_protocol::TileMessage::ScrollStats {
             scroll_batches_total: to_u32_sat(self.scroll_residual_batches_total),
             scroll_full_fallbacks_total: to_u32_sat(self.scroll_residual_fallback_full_total),
             scroll_potential_tiles_total: to_u32_sat(self.scroll_potential_tiles_total),
@@ -161,35 +208,155 @@ impl super::TileCaptureThread {
             host_sent_hash_evictions_total: to_u32_sat(self.emitter.sent_hash_evictions_total()),
             host_cache_miss_reports_total: to_u32_sat(self.client_cache_miss_reports_total),
         }
-        .to_frame();
-        if self.tile_tx.blocking_send(scroll_stats_frame).is_err() {
-            return ScrollEmitResult {
-                all_dirty: residual.all_dirty,
-                detected_scroll_frame,
-                scroll_residual_ratio: residual.scroll_residual_ratio,
-                scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
-                scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
-                scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
-                scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
-                scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
-                scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
-                scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
-                scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
-            };
-        }
+    }
+}
 
-        ScrollEmitResult {
-            all_dirty: residual.all_dirty,
-            detected_scroll_frame,
-            scroll_residual_ratio: residual.scroll_residual_ratio,
-            scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
-            scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
-            scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
-            scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
-            scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
-            scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
-            scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
-            scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
+/// Minimum spacing between ScrollStats telemetry frames.
+pub(crate) const SCROLL_STATS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Decides when the cumulative ScrollStats counters are worth a frame.
+///
+/// They used to accompany every admitted capture. They are now sent only when
+/// a value differs from the last frame sent, and at most once per
+/// `SCROLL_STATS_MIN_INTERVAL`; a change inside the interval is not lost, it
+/// goes out with the first check after the interval.
+#[derive(Default)]
+pub(crate) struct ScrollStatsGate {
+    last_sent: Option<bpane_protocol::TileMessage>,
+    last_sent_at: Option<std::time::Instant>,
+}
+
+impl ScrollStatsGate {
+    /// Returns `stats` when it should be sent now, and records it as sent.
+    pub(crate) fn take_due(
+        &mut self,
+        stats: bpane_protocol::TileMessage,
+        now: std::time::Instant,
+    ) -> Option<bpane_protocol::TileMessage> {
+        if self
+            .last_sent_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SCROLL_STATS_MIN_INTERVAL)
+            || self.last_sent.as_ref() == Some(&stats)
+        {
+            return None;
         }
+        self.last_sent = Some(stats.clone());
+        self.last_sent_at = Some(now);
+        Some(stats)
+    }
+
+    /// A viewer may have joined or lost its state: repeat the current values
+    /// at the next opportunity even if no counter moved, still rate limited.
+    pub(crate) fn request_resend(&mut self) {
+        self.last_sent = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use bpane_protocol::TileMessage;
+
+    use super::{ScrollStatsGate, SCROLL_STATS_MIN_INTERVAL};
+
+    fn stats(scroll_batches_total: u32, host_sent_hash_entries: u32) -> TileMessage {
+        TileMessage::ScrollStats {
+            scroll_batches_total,
+            scroll_full_fallbacks_total: 0,
+            scroll_potential_tiles_total: 0,
+            scroll_saved_tiles_total: 0,
+            scroll_non_quantized_fallbacks_total: 0,
+            scroll_residual_full_repaints_total: 0,
+            scroll_residual_interior_limit_fallbacks_total: 0,
+            scroll_residual_low_saved_ratio_fallbacks_total: 0,
+            scroll_residual_large_row_shift_fallbacks_total: 0,
+            scroll_residual_other_fallbacks_total: 0,
+            scroll_zero_saved_batches_total: 0,
+            scroll_split_region_batches_total: 0,
+            scroll_sticky_band_batches_total: 0,
+            scroll_chrome_tiles_total: 0,
+            scroll_exposed_strip_tiles_total: 0,
+            scroll_interior_residual_tiles_total: 0,
+            scroll_edge_strip_residual_tiles_total: 0,
+            scroll_small_edge_strip_residual_tiles_total: 0,
+            scroll_small_edge_strip_residual_rows_total: 0,
+            scroll_small_edge_strip_residual_area_px_total: 0,
+            host_sent_hash_entries,
+            host_sent_hash_evictions_total: 0,
+            host_cache_miss_reports_total: 0,
+        }
+    }
+
+    #[test]
+    fn unchanged_scroll_stats_are_sent_once_not_per_capture() {
+        let mut gate = ScrollStatsGate::default();
+        let start = Instant::now();
+        let frame = Duration::from_millis(33);
+        let sent = (0..300u32)
+            .filter(|n| gate.take_due(stats(0, 0), start + frame * *n).is_some())
+            .count();
+        assert_eq!(sent, 1, "the initial values go out with the first capture");
+    }
+
+    #[test]
+    fn changing_scroll_stats_are_sent_at_most_once_per_interval() {
+        let mut gate = ScrollStatsGate::default();
+        let start = Instant::now();
+        let frame = Duration::from_millis(33);
+        let mut sent_at = Vec::new();
+        // Ten seconds of captures, each of which moves a counter.
+        for n in 0..300u32 {
+            let now = start + frame * n;
+            if gate.take_due(stats(n, n), now).is_some() {
+                sent_at.push(now);
+            }
+        }
+        assert_eq!(sent_at[0], start, "the first capture is not delayed");
+        assert!(sent_at.len() <= 10, "sent {} frames", sent_at.len());
+        assert!(sent_at.len() >= 9, "sent {} frames", sent_at.len());
+        assert!(sent_at
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= SCROLL_STATS_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn latest_scroll_stats_are_flushed_once_the_page_goes_idle() {
+        let mut gate = ScrollStatsGate::default();
+        let start = Instant::now();
+        assert_eq!(gate.take_due(stats(1, 10), start), Some(stats(1, 10)));
+        // Two more captures inside the interval, then the page is idle.
+        let ms = Duration::from_millis;
+        assert_eq!(gate.take_due(stats(2, 20), start + ms(33)), None);
+        assert_eq!(gate.take_due(stats(3, 30), start + ms(66)), None);
+        // The idle wait polls with the latest counters every 50 ms.
+        let mut flushed = Vec::new();
+        for n in 2..100u64 {
+            let now = start + ms(50 * n);
+            if let Some(message) = gate.take_due(stats(3, 30), now) {
+                flushed.push((now - start, message));
+            }
+        }
+        assert_eq!(flushed, [(SCROLL_STATS_MIN_INTERVAL, stats(3, 30))]);
+    }
+
+    #[test]
+    fn snapshot_repeats_unchanged_scroll_stats_for_a_new_viewer() {
+        let mut gate = ScrollStatsGate::default();
+        let start = Instant::now();
+        assert!(gate.take_due(stats(4, 40), start).is_some());
+        let later = start + SCROLL_STATS_MIN_INTERVAL * 5;
+        assert_eq!(gate.take_due(stats(4, 40), later), None);
+        gate.request_resend();
+        assert_eq!(gate.take_due(stats(4, 40), later), Some(stats(4, 40)));
+        // The repeat is rate limited like any other frame.
+        gate.request_resend();
+        assert_eq!(
+            gate.take_due(stats(4, 40), later + Duration::from_millis(100)),
+            None
+        );
+        assert!(gate
+            .take_due(stats(4, 40), later + SCROLL_STATS_MIN_INTERVAL)
+            .is_some());
     }
 }

@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::warn;
 
 /// Session state for a single connected client.
@@ -11,7 +12,12 @@ pub struct Session {
     last_heartbeat_ms: Arc<AtomicU64>,
     session_start: Instant,
     active: Arc<AtomicBool>,
+    deactivation: Notify,
     heartbeat_timeout: Duration,
+    /// A hidden viewer under the hidden-viewer pause: its page may run no
+    /// timers and no reads for minutes, so only its QUIC connection (keep-
+    /// alive and idle timeout) decides whether it is still there.
+    heartbeat_exempt: AtomicBool,
 }
 
 impl Session {
@@ -22,8 +28,20 @@ impl Session {
             last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
             session_start,
             active: Arc::new(AtomicBool::new(true)),
+            deactivation: Notify::new(),
             heartbeat_timeout,
+            heartbeat_exempt: AtomicBool::new(false),
         }
+    }
+
+    /// Exempts this connection from the heartbeat timeout, or ends that.
+    /// Ending it counts as a heartbeat: the timeout starts afresh.
+    pub fn set_heartbeat_exempt(&self, exempt: bool) {
+        if !self.heartbeat_exempt.swap(exempt, Ordering::Relaxed) || exempt {
+            return;
+        }
+        let ms = self.session_start.elapsed().as_millis() as u64;
+        self.last_heartbeat_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn is_active(&self) -> bool {
@@ -32,6 +50,21 @@ impl Session {
 
     pub fn deactivate(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.deactivation.notify_waiters();
+    }
+
+    /// Resolves once the session is inactive, however long ago that happened.
+    /// Lets a task blocked on something else (the next host frame) stop with
+    /// the session instead of at its next `is_active` poll.
+    pub async fn deactivated(&self) {
+        let notified = self.deactivation.notified();
+        tokio::pin!(notified);
+        // Register before reading the flag: `notify_waiters` stores no permit,
+        // so a deactivation between the check and the await would be missed.
+        notified.as_mut().enable();
+        if self.is_active() {
+            notified.await;
+        }
     }
 
     pub async fn update_heartbeat(&self) {
@@ -40,6 +73,9 @@ impl Session {
     }
 
     pub async fn is_heartbeat_expired(&self) -> bool {
+        if self.heartbeat_exempt.load(Ordering::Relaxed) {
+            return false;
+        }
         let last_ms = self.last_heartbeat_ms.load(Ordering::Relaxed);
         let now_ms = self.session_start.elapsed().as_millis() as u64;
         let elapsed_ms = now_ms.saturating_sub(last_ms);
@@ -86,6 +122,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deactivated_resolves_for_past_and_future_deactivation() {
+        let session = Arc::new(Session::new(5, Duration::from_secs(15)));
+        let waiter = tokio::spawn({
+            let session = session.clone();
+            async move { session.deactivated().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "an active session must keep waiting");
+        session.deactivate();
+        waiter.await.unwrap();
+        // Already inactive: no notification will ever follow, yet it resolves.
+        session.deactivated().await;
+    }
+
+    #[tokio::test]
     async fn session_heartbeat_expires() {
         let session = Session::new(2, Duration::from_millis(50));
         assert!(!session.is_heartbeat_expired().await);
@@ -100,6 +151,26 @@ mod tests {
         session.update_heartbeat().await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!session.is_heartbeat_expired().await);
+    }
+
+    #[tokio::test]
+    async fn exempt_session_outlives_the_heartbeat_timeout_and_restarts_it() {
+        let session = Arc::new(Session::new(6, Duration::from_millis(60)));
+        session.set_heartbeat_exempt(true);
+        let monitor = tokio::spawn({
+            let session = session.clone();
+            async move { session.run_heartbeat_monitor().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(session.is_active(), "a hidden viewer is not timed out");
+        session.set_heartbeat_exempt(false);
+        assert!(
+            !session.is_heartbeat_expired().await,
+            "shown again: the timeout starts afresh"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!session.is_active(), "then it applies again");
+        monitor.await.unwrap();
     }
 
     #[tokio::test]

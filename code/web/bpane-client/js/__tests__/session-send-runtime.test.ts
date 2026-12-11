@@ -99,7 +99,7 @@ describe('SessionSendRuntime', () => {
     ]);
   });
 
-  it('drops mouse-move frames under backpressure but keeps keyboard input', () => {
+  it('withholds mouse moves under backpressure and delivers the latest before other input', () => {
     const {
       runtime,
       writer,
@@ -115,13 +115,71 @@ describe('SessionSendRuntime', () => {
     keyPayload[5] = 0;
     keyPayload[7] = 0xe9;
 
+    const stalePayload = new Uint8Array([INPUT_MOUSE_MOVE, 0x01, 0x00, 0x02, 0x00]);
+    runtime.sendFrame(CH_INPUT, stalePayload);
     runtime.sendFrame(CH_INPUT, mousePayload);
+    expect(writer.writes).toEqual([]);
     runtime.sendFrame(CH_INPUT, keyPayload);
 
+    // The key acts at the newest pointer position; the superseded one is never sent.
     expect(writer.writes).toEqual([
+      encodeFrame(CH_INPUT, mousePayload),
       encodeFrame(CH_INPUT, keyPayload),
     ]);
-    expect(recordTx).toHaveBeenCalledTimes(1);
+    expect(recordTx).toHaveBeenCalledTimes(2);
+  });
+
+  it('delivers the final withheld pointer position once the stream drains', async () => {
+    const { runtime, writer } = createRuntime();
+    let drained!: () => void;
+    const stalled = Object.assign(writer, { ready: new Promise<void>((resolve) => { drained = resolve; }) });
+    runtime.attachWriter(stalled as unknown as WritableStreamDefaultWriter<Uint8Array>);
+    writer.desiredSize = 0;
+
+    runtime.sendFrame(CH_INPUT, new Uint8Array([INPUT_MOUSE_MOVE, 0x01, 0x00, 0x02, 0x00]));
+    const last = new Uint8Array([INPUT_MOUSE_MOVE, 0x30, 0x00, 0x40, 0x00]);
+    runtime.sendFrame(CH_INPUT, last);
+    await Promise.resolve();
+    expect(writer.writes).toEqual([]);
+
+    writer.desiredSize = 1;
+    drained();
+    await Promise.resolve(); await Promise.resolve();
+    expect(writer.writes).toEqual([encodeFrame(CH_INPUT, last)]);
+  });
+
+  it('forgets a withheld position when a newer move goes out directly', async () => {
+    const { runtime, writer } = createRuntime();
+    let drained!: () => void;
+    const stalled = Object.assign(writer, { ready: new Promise<void>((resolve) => { drained = resolve; }) });
+    runtime.attachWriter(stalled as unknown as WritableStreamDefaultWriter<Uint8Array>);
+    writer.desiredSize = 0;
+    runtime.sendFrame(CH_INPUT, new Uint8Array([INPUT_MOUSE_MOVE, 0x01, 0x00, 0x02, 0x00]));
+
+    writer.desiredSize = 1;
+    const newer = new Uint8Array([INPUT_MOUSE_MOVE, 0x05, 0x00, 0x06, 0x00]);
+    runtime.sendFrame(CH_INPUT, newer);
+    drained();
+    await Promise.resolve(); await Promise.resolve();
+    expect(writer.writes).toEqual([encodeFrame(CH_INPUT, newer)]);
+  });
+
+  it('reports writable at once when uncongested and waits for the drain otherwise', async () => {
+    const { runtime, writer } = createRuntime();
+    await runtime.whenWritable(); // No writer yet: frames queue, nothing to wait for.
+    let drained!: () => void;
+    const stalled = Object.assign(writer, { ready: new Promise<void>((resolve) => { drained = resolve; }) });
+    runtime.attachWriter(stalled as unknown as WritableStreamDefaultWriter<Uint8Array>);
+    await runtime.whenWritable();
+
+    writer.desiredSize = 0;
+    let resumed = false;
+    const waiting = runtime.whenWritable().then(() => { resumed = true; });
+    await Promise.resolve(); await Promise.resolve();
+    expect(resumed).toBe(false);
+    drained();
+    await waiting;
+    expect(resumed).toBe(true);
   });
 
   it('keeps only the latest pending camera frame under backpressure and flushes it later', async () => {

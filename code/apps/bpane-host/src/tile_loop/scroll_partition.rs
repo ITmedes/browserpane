@@ -1,10 +1,12 @@
 //! Scroll tile partitioning and residual comparison: split tiles into
 //! content/chrome regions and compute residual dirty set.
 
-use crate::scroll::residual::{offset_tile_rect_for_emit, summarize_shifted_tile_diff};
+use crate::scroll::residual::{
+    analyze_scroll_residual_in_region, offset_tile_rect_for_emit, summarize_shifted_tile_diff,
+};
 use crate::scroll::{
-    analyze_scroll_residual_emit_coords, can_emit_scroll_copy, has_scroll_region_split,
-    is_content_tile_in_scroll_region, should_defer_scroll_repair,
+    can_emit_scroll_copy, has_scroll_region_split, is_content_tile_in_scroll_region,
+    should_defer_scroll_repair,
 };
 use crate::tiles;
 
@@ -60,8 +62,8 @@ fn trim_sticky_bands(
         );
     }
 
-    let mut row_total = vec![0usize; grid.rows as usize];
-    let mut row_residual = vec![0usize; grid.rows as usize];
+    let mut row_total = vec![0usize; grid.rows as usize + 1];
+    let mut row_residual = vec![0usize; grid.rows as usize + 1];
     let mut col_total = vec![0usize; grid.cols as usize];
     let mut col_residual = vec![0usize; grid.cols as usize];
     let mut min_row = u16::MAX;
@@ -215,7 +217,7 @@ pub(crate) fn partition_and_compare(
         (full_emit_coords.to_vec(), Vec::new())
     };
 
-    let initial_analysis = analyze_scroll_residual_emit_coords(
+    let initial_analysis = analyze_scroll_residual_in_region(
         rgba,
         prev,
         stride,
@@ -223,6 +225,8 @@ pub(crate) fn partition_and_compare(
         grid_offset_y,
         scroll_dy,
         &content_emit_coords,
+        srt_for_split,
+        srb_for_split,
     );
 
     let saved_tiles = content_emit_coords
@@ -350,5 +354,67 @@ pub(crate) fn partition_and_compare(
         scroll_dy,
         split_region: have_split,
         sticky_band_active: sticky_bands.is_active(),
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn exposed_viewport_tiles_are_repaired_even_when_matching_outside_chrome() {
+        let grid = tiles::TileGrid::new(128, 320, 64);
+        let stride = 128 * 4;
+        let coords: Vec<_> = (0..grid.rows)
+            .flat_map(|row| (0..grid.cols).map(move |col| tiles::TileCoord::new(col, row)))
+            .collect();
+        for (top, bottom) in [(64, 256), (80, 271)] {
+            for dy in [-128i16, -64, 64, 128] {
+                let mut previous = vec![255u8; stride * 320];
+                for y in top..bottom {
+                    previous[y as usize * stride..(y as usize + 1) * stride].fill(y as u8);
+                }
+                let mut current = previous.clone();
+                for y in top..bottom {
+                    let source = i32::from(y) + i32::from(dy);
+                    let row = &mut current[y as usize * stride..(y as usize + 1) * stride];
+                    if source >= i32::from(top) && source < i32::from(bottom) {
+                        row.copy_from_slice(
+                            &previous[source as usize * stride..(source as usize + 1) * stride],
+                        );
+                    } else {
+                        row.fill(255); // same as chrome, but NOT copied by the client
+                    }
+                }
+                let scroll = DetectedScrollFrame {
+                    dy,
+                    confidence: 1.0,
+                    source: "test",
+                    direction_matches: true,
+                    min_confidence: None,
+                    row_shift: i32::from(dy) / 64,
+                    region_top: top,
+                    region_bottom: bottom,
+                    region_right: 128,
+                };
+                let result = partition_and_compare(
+                    &current, &previous, stride, &grid, 0, 64, 64, dy, &coords, &scroll, top, 320,
+                    128, 128,
+                );
+                for coord in &coords {
+                    if !is_content_tile_in_scroll_region(*coord, 64, top, bottom, 128) {
+                        continue;
+                    }
+                    let source_top = i32::from(coord.row) * 64 + i32::from(dy);
+                    if source_top < i32::from(top) || source_top + 64 > i32::from(bottom) {
+                        assert!(
+                            result.residual.contains(coord)
+                                || result.chrome_emit_coords.contains(coord),
+                            "exposed tile {coord:?} omitted for dy={dy}, region={top}..{bottom}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
