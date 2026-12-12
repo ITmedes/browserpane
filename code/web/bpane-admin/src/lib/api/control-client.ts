@@ -83,7 +83,7 @@ export class ControlClient {
     this.#baseUrl = new URL(options.baseUrl);
     this.#accessTokenProvider = options.accessTokenProvider;
     this.#onAuthenticationFailure = options.onAuthenticationFailure;
-    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
   async getAccessToken(): Promise<string> {

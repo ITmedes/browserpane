@@ -9,6 +9,21 @@ import {
 } from './authenticated-api';
 
 describe('AuthenticatedApiClient', () => {
+  it('retains the browser receiver when using the default fetch', async () => {
+    vi.stubGlobal('fetch', function (this: unknown) {
+      if (this !== globalThis) throw new TypeError('Illegal invocation');
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+    try {
+      const client = new AuthenticatedApiClient({
+        baseUrl: 'https://pane.test', accessTokenProvider: () => 'token',
+      });
+      expect((await client.request('/api/v1/sessions')).status).toBe(204);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('adds the bearer token and preserves request headers and bodies', async () => {
     const fetchImpl = vi.fn<FetchLike>(async () => jsonResponse({ ok: true }, 201));
     const client = new AuthenticatedApiClient({

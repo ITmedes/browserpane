@@ -81,3 +81,16 @@ CI stage sequence, then confirm the hosted Node job on the new PR head.
 
 The full client CI sequence passes locally on Node 22.23.2: clean install,
 typecheck, 996 tests, coverage (87.61% branches) and production build.
+
+Compose run 48933369717 also exposed a native browser fetch receiver error in
+the standalone preview. Shared auth and admin API adapters captured bare fetch
+and invoked it as a class member. Bind the default browser fetch at those
+boundaries, preserving explicitly injected implementations; add receiver-sensitive
+auth/config/API regressions and run admin/auth checks, tests, coverage and builds.
+
+The hosted Browser client job passes on `fbf4a70b` (Validation run 48934825126).
+A real Chrome check reproduces the unbound native fetch exception and confirms
+that the fixed default auth-config and authenticated API requests succeed.
+
+All 11 auth/admin validation stages pass locally after binding fetch, including
+209 compatibility-admin tests, 639 unified-admin tests, coverage and builds.

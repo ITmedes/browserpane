@@ -67,7 +67,7 @@ export class AuthenticatedApiClient {
   constructor(options: AuthenticatedApiClientOptions) {
     this.#baseUrl = new URL(options.baseUrl);
     this.#accessTokenProvider = options.accessTokenProvider;
-    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#onAuthenticationFailure = options.onAuthenticationFailure;
     this.#authentication = options.authentication ?? 'required';
     this.#errorFactory = options.errorFactory ?? defaultErrorFactory;

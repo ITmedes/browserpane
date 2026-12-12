@@ -18,6 +18,19 @@ const COMPLETE_CONFIG = {
 };
 
 describe('AuthConfigClient', () => {
+  it('retains the browser receiver when using the default fetch', async () => {
+    vi.stubGlobal('fetch', function (this: unknown) {
+      if (this !== globalThis) throw new TypeError('Illegal invocation');
+      return Promise.resolve(jsonResponse(COMPLETE_CONFIG));
+    });
+    try {
+      await expect(new AuthConfigClient({ baseUrl: 'https://pane.test' }).load())
+        .resolves.toEqual(COMPLETE_CONFIG);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('loads and validates the complete runtime auth configuration', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => jsonResponse(COMPLETE_CONFIG));
     const client = new AuthConfigClient({

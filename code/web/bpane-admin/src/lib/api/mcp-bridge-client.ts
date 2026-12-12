@@ -54,7 +54,7 @@ export class McpBridgeClient {
   constructor(options: McpBridgeClientOptions) {
     this.#controlUrl = new URL(options.controlUrl);
     this.#accessTokenProvider = options.accessTokenProvider;
-    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#onAuthenticationFailure = options.onAuthenticationFailure;
   }
 
