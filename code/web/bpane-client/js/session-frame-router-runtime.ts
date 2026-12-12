@@ -7,6 +7,7 @@ import {
   CH_VIDEO,
 } from './protocol.js';
 import { CH_TILES, type TileCompositor } from './tile-compositor.js';
+import { expandTileGroup, isTileGroup } from './render/tile-group.js';
 import type { TileCommandStats } from './session-stats.js';
 import type { PendingTileBatchStats } from './session-stats/models.js';
 
@@ -109,6 +110,15 @@ export class SessionFrameRouterRuntime {
 
   private handleTilePayload(payload: Uint8Array): void {
     this.stats.tileCommandBytes += payload.byteLength;
+    if (!isTileGroup(payload)) {
+      this.handleTileCommand(payload);
+      return;
+    }
+    // A group stands for its draw commands at its own place in the stream.
+    for (const command of expandTileGroup(payload)) this.handleTileCommand(command);
+  }
+
+  private handleTileCommand(payload: Uint8Array): void {
     const command = this.tileCompositor.handlePayload(payload);
     if (!command) {
       this.stats.tileCommandCounts.unknown += 1;

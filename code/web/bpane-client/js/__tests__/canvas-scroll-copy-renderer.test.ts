@@ -46,9 +46,9 @@ describe('CanvasScrollCopyRenderer', () => {
 
     expect(scratchCanvas.width).toBe(640);
     expect(scratchCanvas.height).toBe(640);
-    expect(scratchCtx.clearRect).toHaveBeenCalledWith(0, 0, 640, 640);
-    expect(scratchCtx.drawImage).toHaveBeenCalledWith(canvas, 0, 0);
-    expect(ctx.drawImage).toHaveBeenCalledWith(scratchCanvas, 0, 128);
+    expect(scratchCtx.clearRect).toHaveBeenCalledWith(0, 0, 640, 512);
+    expect(scratchCtx.drawImage).toHaveBeenCalledWith(canvas, 0, 0, 640, 512, 0, 0, 640, 512);
+    expect(ctx.drawImage).toHaveBeenCalledWith(scratchCanvas, 0, 0, 640, 512, 0, 128, 640, 512);
   });
 
   it('clips viewport-only scroll copies to the shifted destination region', () => {
@@ -75,8 +75,8 @@ describe('CanvasScrollCopyRenderer', () => {
     );
   });
 
-  it('does not crash when the scratch canvas has no 2d context', () => {
-    const { ctx } = createMainContext();
+  it('performs a clipped self-copy instead of silently losing regional scrolls when scratch allocation fails', () => {
+    const { ctx, canvas } = createMainContext();
     const scratchCanvas = createScratchCanvas(null);
     const renderer = new CanvasScrollCopyRenderer(() => scratchCanvas);
 
@@ -91,6 +91,16 @@ describe('CanvasScrollCopyRenderer', () => {
       screenH: 640,
     });
 
+    expect(ctx.drawImage).toHaveBeenCalledWith(canvas, 0, 64, 400, 192, 0, 128, 400, 192);
+  });
+
+  it('does not allocate or copy when no source pixels survive a scroll', () => {
+    const { ctx } = createMainContext();
+    const create = vi.fn();
+    const renderer = new CanvasScrollCopyRenderer(create);
+    expect(renderer.apply({ ctx, dx: 0, dy: 256, regionTop: 64, regionBottom: 320, regionRight: 400,
+      screenW: 640, screenH: 640 })).toBe(false);
+    expect(create).not.toHaveBeenCalled();
     expect(ctx.drawImage).not.toHaveBeenCalled();
   });
 });

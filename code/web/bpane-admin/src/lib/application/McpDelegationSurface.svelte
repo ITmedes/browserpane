@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { AdminRequestCoordinator, type AdminRequest } from './admin-request-coordinator';
   import { McpBridgeClient } from '../api/mcp-bridge-client';
   import type { ControlClient } from '../api/control-client';
   import type { McpBridgeHealth } from '../api/mcp-bridge-client';
@@ -25,6 +27,8 @@
     onRefreshSessions,
     onRefreshSelectedSession,
   }: McpDelegationSurfaceProps = $props();
+  const requests = new AdminRequestCoordinator();
+  onDestroy(() => requests.invalidate());
   let currentKey = $state('');
   let lastRefreshVersion = $state(0);
   let health = $state<McpBridgeHealth | null>(null);
@@ -48,11 +52,12 @@
   }));
 
   $effect(() => {
-    const nextKey = `${mcpBridge?.controlUrl ?? 'none'}:${selectedSession?.id ?? 'none'}`;
+    const nextKey = contextKey();
     if (nextKey === currentKey) {
       return;
     }
     currentKey = nextKey;
+    requests.setContext(nextKey);
     health = null;
     loading = false;
     error = null;
@@ -74,16 +79,17 @@
 
   async function refreshBridge(showFeedback = true): Promise<void> {
     const client = bridgeClient;
-    const requestKey = currentKey;
     if (!client) {
       return;
     }
+    const request = requests.begin(contextKey(), 'refresh');
+    if (!request) return;
     loading = true;
     error = null;
     feedback = null;
     try {
       const nextHealth = await client.getHealth();
-      if (!isCurrentRequest(requestKey)) {
+      if (!isCurrentRequest(request)) {
         return;
       }
       health = nextHealth;
@@ -91,187 +97,104 @@
         feedback = successFeedback('MCP bridge status refreshed.');
       }
     } catch (refreshError) {
-      if (isCurrentRequest(requestKey)) {
+      if (isCurrentRequest(request)) {
         error = errorMessage(refreshError);
         feedback = null;
       }
     } finally {
-      if (isCurrentRequest(requestKey)) {
+      if (isCurrentRequest(request)) {
         loading = false;
       }
+      requests.finish(request);
     }
   }
 
   async function authorizeSelectedSession(): Promise<void> {
     const session = selectedSession;
     const bridge = mcpBridge;
-    const client = bridgeClient;
-    const requestKey = currentKey;
-    if (!session || !bridge) {
-      return;
-    }
-    loading = true;
-    error = null;
-    feedback = null;
-    try {
-      await authorizeSession(session.id, bridge);
-      await onRefreshSessions();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      await onRefreshSelectedSession();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      health = await client?.getHealth() ?? health;
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      feedback = successFeedback('MCP authorized for the selected session.');
-    } catch (delegateError) {
-      if (isCurrentRequest(requestKey)) {
-        error = errorMessage(delegateError);
-      }
-    } finally {
-      if (isCurrentRequest(requestKey)) {
-        loading = false;
-      }
-    }
+    if (!session || !bridge) return;
+    await mutate(() => authorizeSession(session.id, bridge), 'MCP authorized for the selected session.');
   }
 
   async function revokeSelectedSession(): Promise<void> {
     const session = selectedSession;
-    const client = bridgeClient;
-    const requestKey = currentKey;
-    if (!session) {
-      return;
-    }
+    if (!session) return;
     if (health?.control_session_id === session.id) {
       error = 'Clear the default MCP session before revoking this authorization.';
       feedback = null;
       return;
     }
-    loading = true;
-    error = null;
-    feedback = null;
-    try {
-      await controlClient.clearAutomationDelegate(session.id);
-      await onRefreshSessions();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      await onRefreshSelectedSession();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      health = await client?.getHealth() ?? health;
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      feedback = successFeedback('MCP authorization was revoked for the selected session.');
-    } catch (clearError) {
-      if (isCurrentRequest(requestKey)) {
-        error = errorMessage(clearError);
-      }
-    } finally {
-      if (isCurrentRequest(requestKey)) {
-        loading = false;
-      }
-    }
+    await mutate(() => controlClient.clearAutomationDelegate(session.id),
+      'MCP authorization was revoked for the selected session.');
   }
 
   async function setDefaultSession(): Promise<void> {
     const session = selectedSession;
     const bridge = mcpBridge;
     const client = bridgeClient;
-    const requestKey = currentKey;
-    if (!session || !bridge || !client) {
-      return;
-    }
-    loading = true;
-    error = null;
-    feedback = null;
-    try {
-      if (!isDelegatedToBridge(session, bridge)) {
-        await authorizeSession(session.id, bridge);
-      }
+    if (!session || !bridge || !client) return;
+    await mutate(async () => {
+      if (!isDelegatedToBridge(session, bridge)) await authorizeSession(session.id, bridge);
       await client.setControlSession(session.id);
-      await onRefreshSessions();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      await onRefreshSelectedSession();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      health = await client.getHealth();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      feedback = successFeedback('Selected session is now the default MCP session.');
-    } catch (clearError) {
-      if (isCurrentRequest(requestKey)) {
-        error = errorMessage(clearError);
-      }
-    } finally {
-      if (isCurrentRequest(requestKey)) {
-        loading = false;
-      }
-    }
+    }, 'Selected session is now the default MCP session.');
   }
 
   async function clearDefaultSession(): Promise<void> {
     const client = bridgeClient;
-    const requestKey = currentKey;
-    if (!client) {
-      return;
-    }
+    if (!client) return;
+    await mutate(() => client.clearControlSession(), 'Default MCP session was cleared.');
+  }
+
+  async function mutate(action: () => Promise<unknown>, message: string): Promise<void> {
+    const client = bridgeClient;
+    if (!client) return;
+    const request = requests.begin(contextKey(), 'mutation');
+    if (!request) return;
     loading = true;
     error = null;
     feedback = null;
     try {
-      await client.clearControlSession();
+      await action();
+      if (!isCurrentRequest(request)) return;
       await onRefreshSessions();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
+      if (!isCurrentRequest(request)) return;
       await onRefreshSelectedSession();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      health = await client.getHealth();
-      if (!isCurrentRequest(requestKey)) {
-        return;
-      }
-      feedback = successFeedback('Default MCP session was cleared.');
-    } catch (clearError) {
-      if (isCurrentRequest(requestKey)) {
-        error = errorMessage(clearError);
-      }
+      if (!isCurrentRequest(request)) return;
+      const nextHealth = await client.getHealth();
+      if (!isCurrentRequest(request)) return;
+      health = nextHealth;
+      feedback = successFeedback(message);
+    } catch (mutationError) {
+      if (isCurrentRequest(request)) error = errorMessage(mutationError);
     } finally {
-      if (isCurrentRequest(requestKey)) {
-        loading = false;
-      }
+      if (isCurrentRequest(request)) loading = false;
+      requests.finish(request);
     }
   }
 
   async function copyEndpoint(): Promise<void> {
     const endpointUrl = viewModel.endpointUrl;
-    const requestKey = currentKey;
     if (!endpointUrl) {
       return;
     }
+    if (loading) return;
+    const request = requests.begin(contextKey(), 'mutation');
+    if (!request) return;
+    loading = true;
     error = null;
     feedback = null;
     try {
       await navigator.clipboard.writeText(endpointUrl);
-      if (isCurrentRequest(requestKey)) {
+      if (isCurrentRequest(request)) {
         feedback = successFeedback('Session MCP endpoint copied.');
       }
     } catch (copyError) {
-      if (isCurrentRequest(requestKey)) {
+      if (isCurrentRequest(request)) {
         error = errorMessage(copyError);
       }
+    } finally {
+      if (isCurrentRequest(request)) loading = false;
+      requests.finish(request);
     }
   }
 
@@ -288,8 +211,12 @@
     return Boolean(delegate && bridge && delegate.client_id === bridge.clientId && (!bridge.issuer || delegate.issuer === bridge.issuer));
   }
 
-  function isCurrentRequest(requestKey: string): boolean {
-    return requestKey === currentKey;
+  function contextKey(): string {
+    return `${mcpBridge?.controlUrl ?? 'none'}:${selectedSession?.id ?? 'none'}`;
+  }
+
+  function isCurrentRequest(request: AdminRequest): boolean {
+    return requests.isCurrent(request, contextKey());
   }
 
   function errorMessage(value: unknown): string {

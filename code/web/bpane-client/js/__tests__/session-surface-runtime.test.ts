@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { SessionSurfaceRuntime } from '../session-surface-runtime.js';
 import { installCanvasGetContextMock } from './canvas-test-helpers.js';
 
@@ -25,24 +25,25 @@ function createTileCompositor() {
     setContext: vi.fn(),
     setWebGLRenderer: vi.fn(),
     setCacheMissHandler: vi.fn(),
+    setVideoRegionChangeHandler: vi.fn(),
     getGridConfig: vi.fn(() => null),
     getVideoRegion: vi.fn(() => null),
   };
 }
 
 describe('SessionSurfaceRuntime', () => {
-  let observe: ReturnType<typeof vi.fn>;
-  let disconnect: ReturnType<typeof vi.fn>;
+  let observe: Mock<ResizeObserver['observe']>;
+  let disconnect: Mock<ResizeObserver['disconnect']>;
   let canvasGetContextSpy: ReturnType<typeof installCanvasGetContextMock>;
 
   beforeEach(() => {
     observe = vi.fn();
     disconnect = vi.fn();
     canvasGetContextSpy = installCanvasGetContextMock();
-    (globalThis as any).ResizeObserver = vi.fn(() => ({
+    (globalThis as any).ResizeObserver = vi.fn(function () { return {
       observe,
       disconnect,
-    }));
+    }; });
     (globalThis as any).requestAnimationFrame = vi.fn(() => 1);
   });
 
@@ -109,6 +110,7 @@ describe('SessionSurfaceRuntime', () => {
     expect(container.querySelectorAll('canvas')).toHaveLength(0);
     expect(container.style.position).toBe('absolute');
     expect(tileCompositor.setCacheMissHandler).toHaveBeenLastCalledWith(null);
+    expect(tileCompositor.setVideoRegionChangeHandler).toHaveBeenLastCalledWith(null);
     expect(tileCompositor.setWebGLRenderer).toHaveBeenCalledWith(null);
   });
 
@@ -132,5 +134,72 @@ describe('SessionSurfaceRuntime', () => {
 
     runtime.destroy();
     expect(container.style.position).toBe('absolute');
+  });
+
+  it('retires pending video immediately on applied region transitions, even between RAFs', () => {
+    const tileCompositor = createTileCompositor();
+    const runtime = new SessionSurfaceRuntime({
+      container: createContainer(), tileCompositor, hiDpi: false,
+      renderBackend: 'canvas2d', onTileCacheMiss: vi.fn(),
+      sendResizeRequest: vi.fn(), setRemoteSize: vi.fn(),
+    });
+    const frame = { close: vi.fn(), displayWidth: 320, displayHeight: 180 } as unknown as VideoFrame;
+    runtime.handleDecodedFrame(frame, null);
+    const onRegionChange = tileCompositor.setVideoRegionChangeHandler.mock.calls[0][0];
+    onRegionChange();
+    onRegionChange();
+    expect(frame.close).toHaveBeenCalledOnce();
+    runtime.destroy();
+    expect(frame.close).toHaveBeenCalledOnce();
+  });
+
+  it('reports WebGL context loss for fresh-snapshot reconnect and removes the listener on destroy', () => {
+    const onRenderError = vi.fn();
+    const renderer = { resize: vi.fn(), destroy: vi.fn() };
+    const runtime = new SessionSurfaceRuntime({
+      container: createContainer(), tileCompositor: createTileCompositor(), hiDpi: false,
+      onTileCacheMiss: vi.fn(), sendResizeRequest: vi.fn(), setRemoteSize: vi.fn(), onRenderError,
+      createWebGLRenderer: () => ({
+        renderer: renderer as any,
+        diagnostics: { backend: 'webgl2', renderer: 'hardware', vendor: 'test', software: false, reason: 'hardware-accelerated' },
+      }),
+    });
+    const canvas = runtime.getCanvas();
+    canvas.dispatchEvent(new Event('webglcontextlost'));
+    expect(onRenderError).toHaveBeenCalledWith(expect.objectContaining({ message: 'WebGL rendering context lost' }));
+    runtime.destroy();
+    canvas.dispatchEvent(new Event('webglcontextlost'));
+    expect(onRenderError).toHaveBeenCalledOnce();
+    expect(renderer.destroy).toHaveBeenCalledOnce();
+  });
+
+  it('preserves fractional observed CSS dimensions until physical capture alignment', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('devicePixelRatio', 1.5);
+    const container = createContainer();
+    const originalRect = container.getBoundingClientRect();
+    container.getBoundingClientRect = () => ({ ...originalRect, width: 1365.5, height: 769.5 });
+    let observerCallback: ResizeObserverCallback;
+    const sendResizeRequest = vi.fn();
+    const runtime = new SessionSurfaceRuntime({
+      container, tileCompositor: createTileCompositor(), hiDpi: true,
+      resizeSource: 'container', resizeAlignment: { width: 8, height: 2 },
+      renderBackend: 'canvas2d', onTileCacheMiss: vi.fn(), sendResizeRequest,
+      setRemoteSize: vi.fn(), createResizeObserver: callback => {
+        observerCallback = callback;
+        return { observe, disconnect };
+      },
+    });
+    try {
+      expect([runtime.getCanvas().width, runtime.getCanvas().height]).toEqual([2048, 1154]);
+      observerCallback!([{ contentRect: container.getBoundingClientRect() } as ResizeObserverEntry], {} as ResizeObserver);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(sendResizeRequest.mock.calls).toEqual([[2048, 1154]]);
+      expect([runtime.getCanvas().width, runtime.getCanvas().height]).toEqual([2048, 1154]);
+    } finally {
+      runtime.destroy();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

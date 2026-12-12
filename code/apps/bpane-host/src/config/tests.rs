@@ -45,6 +45,20 @@ fn h264_mode_defaults_to_video_tiles() {
 }
 
 #[test]
+fn h264_mode_invalid_value_uses_the_default_not_always() {
+    let _environment = EnvironmentFixture::capture(&["BPANE_H264_MODE"]);
+    for value in ["video_tile", "auto", "1", "alway s"] {
+        std::env::set_var("BPANE_H264_MODE", value);
+        assert_eq!(H264Mode::from_env(), H264Mode::VideoTiles, "{value}");
+    }
+    // Explicit values keep their meaning.
+    std::env::set_var("BPANE_H264_MODE", " Always ");
+    assert_eq!(H264Mode::from_env(), H264Mode::Always);
+    std::env::set_var("BPANE_H264_MODE", "off");
+    assert_eq!(H264Mode::from_env(), H264Mode::Off);
+}
+
+#[test]
 fn h264_mode_always_starts_enabled() {
     assert!(H264Mode::Always.starts_enabled());
 }
@@ -143,6 +157,7 @@ fn tile_capture_config_has_sane_defaults() {
         "BPANE_SCROLL_COPY_QUANTUM_PX",
         "BPANE_SCROLL_ACTIVE_FRAME_INTERVAL_MS",
         "BPANE_SCROLL_ACTIVE_CAPTURE_FRAMES",
+        "BPANE_TILE_FRAME_INTERVAL_MS",
         "BPANE_CDP_MIN_VIDEO_WIDTH",
         "BPANE_CDP_MIN_VIDEO_HEIGHT",
         "BPANE_CDP_MIN_VIDEO_AREA_RATIO",
@@ -158,6 +173,7 @@ fn tile_capture_config_has_sane_defaults() {
         "BPANE_SCROLL_COPY_QUANTUM_PX",
         "BPANE_SCROLL_ACTIVE_FRAME_INTERVAL_MS",
         "BPANE_SCROLL_ACTIVE_CAPTURE_FRAMES",
+        "BPANE_TILE_FRAME_INTERVAL_MS",
         "BPANE_CDP_MIN_VIDEO_WIDTH",
         "BPANE_CDP_MIN_VIDEO_HEIGHT",
         "BPANE_CDP_MIN_VIDEO_AREA_RATIO",
@@ -170,12 +186,67 @@ fn tile_capture_config_has_sane_defaults() {
     let cfg = TileCaptureConfig::from_env();
     assert_eq!(cfg.h264_mode, H264Mode::VideoTiles);
     assert_eq!(cfg.tile_size, 64);
-    assert_eq!(cfg.base_frame_interval, Duration::from_millis(100));
+    assert_eq!(cfg.chromium_wheel_step_px, 64);
+    assert_eq!(cfg.scroll_copy_quantum_px, 32);
+    assert_eq!(cfg.base_frame_interval, Duration::from_millis(16));
     assert!(cfg.video_classification_enabled);
     assert!(!cfg.scroll_thin_mode_enabled);
     assert!(cfg.min_cdp_video_width_px % 2 == 0, "width must be even");
     assert!(cfg.min_cdp_video_height_px % 2 == 0, "height must be even");
     assert_eq!(cfg.cdp_video_tile_margin, 1);
+}
+
+#[test]
+fn tile_capture_interval_is_configurable_and_bounded() {
+    let _environment = EnvironmentFixture::capture(&["BPANE_TILE_FRAME_INTERVAL_MS"]);
+    for (value, expected_ms) in [("100", 100), ("0", 8), ("2000", 1000), ("invalid", 16)] {
+        std::env::set_var("BPANE_TILE_FRAME_INTERVAL_MS", value);
+        assert_eq!(
+            TileCaptureConfig::from_env().base_frame_interval,
+            Duration::from_millis(expected_ms)
+        );
+    }
+}
+
+#[test]
+fn experimental_damage_readback_is_opt_in_and_invalid_values_stay_off() {
+    let _environment = EnvironmentFixture::capture(&["BPANE_EXPERIMENTAL_DAMAGE_READBACK"]);
+    std::env::remove_var("BPANE_EXPERIMENTAL_DAMAGE_READBACK");
+    assert!(!TileCaptureConfig::from_env().damage_readback);
+    for (value, enabled) in [("1", true), ("0", false), ("invalid", false)] {
+        std::env::set_var("BPANE_EXPERIMENTAL_DAMAGE_READBACK", value);
+        assert_eq!(TileCaptureConfig::from_env().damage_readback, enabled);
+    }
+}
+
+#[test]
+fn scroll_copy_quantum_defaults_to_half_tile_without_changing_wheel_input() {
+    let _environment = EnvironmentFixture::capture(&[
+        "BPANE_SCROLL_COPY_QUANTUM_PX",
+        "BPANE_CHROMIUM_WHEEL_STEP_PX",
+    ]);
+    std::env::remove_var("BPANE_SCROLL_COPY_QUANTUM_PX");
+    std::env::set_var("BPANE_CHROMIUM_WHEEL_STEP_PX", "128");
+    let cfg = TileCaptureConfig::from_env();
+    assert_eq!(cfg.scroll_copy_quantum_px, 32);
+    assert_eq!(cfg.chromium_wheel_step_px, 128);
+    for quantum in [0u16, 16, 64, 96, 512] {
+        std::env::set_var("BPANE_SCROLL_COPY_QUANTUM_PX", quantum.to_string());
+        let cfg = TileCaptureConfig::from_env();
+        assert_eq!(cfg.scroll_copy_quantum_px, quantum);
+        assert_eq!(cfg.chromium_wheel_step_px, 128);
+    }
+}
+
+#[test]
+fn experimental_damage_analysis_is_independently_opt_in() {
+    let _environment = EnvironmentFixture::capture(&["BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS"]);
+    std::env::remove_var("BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS");
+    assert!(!TileCaptureConfig::from_env().damage_analysis);
+    for (value, enabled) in [("1", true), ("0", false), ("invalid", false)] {
+        std::env::set_var("BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS", value);
+        assert_eq!(TileCaptureConfig::from_env().damage_analysis, enabled);
+    }
 }
 
 #[test]
@@ -251,4 +322,19 @@ fn env_u32_clamped_returns_default_on_invalid() {
 fn preflight_checks_does_not_panic() {
     // Just verify it doesn't crash — it only logs warnings.
     preflight_checks();
+}
+
+#[test]
+fn tile_group_is_off_unless_exactly_zstd_or_zstd_all() {
+    assert_eq!(tile_group_from(None), TileGroup::Off);
+    assert_eq!(tile_group_from(Some("")), TileGroup::Off);
+    assert_eq!(tile_group_from(Some("off")), TileGroup::Off);
+    assert_eq!(tile_group_from(Some("zstd")), TileGroup::Zstd);
+    assert_eq!(tile_group_from(Some(" zstd ")), TileGroup::Zstd);
+    assert_eq!(tile_group_from(Some("zstd-all")), TileGroup::ZstdAll);
+    assert_eq!(tile_group_from(Some("ZSTD1")), TileGroup::Off);
+    assert_eq!(tile_group_from(Some("zstd_all")), TileGroup::Off);
+    assert_eq!(tile_group_from(Some("all")), TileGroup::Off);
+    assert_eq!(tile_group_from(Some("lz4")), TileGroup::Off);
+    assert!(!TileGroup::Off.on() && TileGroup::Zstd.on() && TileGroup::ZstdAll.on());
 }

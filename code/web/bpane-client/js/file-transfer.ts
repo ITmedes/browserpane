@@ -13,6 +13,7 @@ interface FileTransferOptions {
   container: HTMLElement;
   enabled: boolean;
   sendFrame: SendFrameFn;
+  waitForDrain?: () => Promise<void>;
 }
 
 export class FileTransferController {
@@ -23,7 +24,7 @@ export class FileTransferController {
 
   constructor(options: FileTransferOptions) {
     this.enabled = options.enabled;
-    this.uploadRuntime = new FileUploadRuntime(options.sendFrame);
+    this.uploadRuntime = new FileUploadRuntime(options.sendFrame, options.waitForDrain);
     this.domBindings = new FileTransferDomBindings({
       container: options.container,
       enabled: options.enabled,

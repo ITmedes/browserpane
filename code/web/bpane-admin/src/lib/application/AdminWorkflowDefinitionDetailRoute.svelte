@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { base } from '$app/paths';
+  import { resolve } from '$app/paths';
+  const base = resolve('/').replace(/\/$/, '');
   import { onMount } from 'svelte';
   import type { WorkflowClient } from '../api/workflow-client';
   import type {

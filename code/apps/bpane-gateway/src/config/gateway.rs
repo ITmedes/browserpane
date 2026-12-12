@@ -24,6 +24,10 @@ pub struct GatewayConfig {
     #[arg(long, default_value_t = 8932)]
     pub api_port: u16,
 
+    /// HTTP API bind address; defaults to --bind for backward compatibility.
+    #[arg(long)]
+    pub api_bind: Option<String>,
+
     /// Public browser-facing gateway URL returned in session connect metadata.
     #[arg(long, default_value = "https://localhost:4433")]
     pub public_gateway_url: String,
@@ -45,6 +49,53 @@ pub struct GatewayConfig {
         default_value_t = true
     )]
     pub protocol_legacy_compatibility: bool,
+
+    /// Congestion controller of the viewer link's sending side (QUIC).
+    /// `cubic` is the transport library's default; `bbr` is its experimental
+    /// BBR, which does not back off on random loss.
+    #[arg(
+        long = "quic-congestion",
+        env = "BPANE_GATEWAY_QUIC_CONGESTION",
+        value_enum,
+        default_value_t = crate::transport::CongestionController::Cubic
+    )]
+    pub quic_congestion: crate::transport::CongestionController,
+
+    /// Initial QUIC congestion window in bytes (2400 to 4194304). Unset keeps
+    /// the controller's default: 12000 for cubic and new-reno, 240000 for bbr.
+    #[arg(
+        long = "quic-initial-window",
+        env = "BPANE_GATEWAY_QUIC_INITIAL_WINDOW"
+    )]
+    pub quic_initial_window: Option<u64>,
+
+    /// Send cursor and audio frames on a second QUIC stream with a higher
+    /// send priority to viewers that ask for one, so that they do not wait
+    /// behind queued tile bytes or a lost packet of the main stream. Off by
+    /// default: every frame shares the main stream, as before.
+    #[arg(
+        long = "quic-urgent-stream",
+        env = "BPANE_GATEWAY_QUIC_URGENT_STREAM",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        default_value_t = false
+    )]
+    pub quic_urgent_stream: bool,
+
+    /// Send no tile or video frames to a viewer whose page says it is hidden,
+    /// tell the host to stop capturing while no connected viewer can see the
+    /// picture, and let a hidden viewer's QUIC connection, not the heartbeat
+    /// timeout, decide whether it is still there. Sound, pointer and input
+    /// are unaffected; a viewer shown again gets a full refresh. Off by
+    /// default: a hidden viewer gets everything, as before.
+    #[arg(
+        long = "pause-hidden-viewers",
+        env = "BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        default_value_t = false
+    )]
+    pub pause_hidden_viewers: bool,
 
     /// Maximum number of non-owner browser viewers allowed in a shared session.
     #[arg(long, default_value_t = 10)]

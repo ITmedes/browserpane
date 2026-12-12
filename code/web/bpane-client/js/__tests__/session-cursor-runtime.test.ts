@@ -140,4 +140,69 @@ describe('SessionCursorRuntime', () => {
     expect(cursorCtx.beginPath).not.toHaveBeenCalled();
     expect(cursorCtx.drawImage).not.toHaveBeenCalled();
   });
+
+  describe('local pointer priority', () => {
+    function movePayload(x: number, y: number): Uint8Array {
+      const payload = new Uint8Array(5);
+      const view = new DataView(payload.buffer);
+      view.setUint8(0, 0x01);
+      view.setUint16(1, x, true);
+      view.setUint16(3, y, true);
+      return payload;
+    }
+
+    function createTimed() {
+      vi.useFakeTimers();
+      const cursorEl = document.createElement('canvas');
+      const cursorCtx = cursorEl.getContext('2d') as CanvasRenderingContext2D;
+      const moveTo = (cursorCtx as unknown as { moveTo: ReturnType<typeof vi.fn> }).moveTo;
+      const runtime = new SessionCursorRuntime({
+        canvas: document.createElement('canvas'), cursorEl, cursorCtx,
+        now: () => Date.now(),
+      });
+      return { runtime, positions: (): unknown[][] => moveTo.mock.calls };
+    }
+
+    it('does not draw the late echo of its own motion', () => {
+      const { runtime, positions } = createTimed();
+      runtime.drawLocalMove(10, 10);
+      runtime.drawLocalMove(50, 50);
+      expect(runtime.handlePayload(movePayload(10, 10))).toBe(false); // echo of the first move
+      expect(positions().at(-1)).toEqual([50, 50]);
+      vi.advanceTimersByTime(100);
+      runtime.drawLocalMove(90, 90);
+      expect(runtime.handlePayload(movePayload(50, 50))).toBe(false);
+      expect(runtime.handlePayload(movePayload(90, 90))).toBe(false);
+      vi.advanceTimersByTime(1000);
+      // Once the pointer rests, the newest host report is applied exactly once.
+      expect(positions()).toEqual([[10, 10], [50, 50], [90, 90], [90, 90]]);
+      vi.useRealTimers();
+    });
+
+    it('shows a pointer moved by someone else once local motion rests, and at once when idle', () => {
+      const { runtime, positions } = createTimed();
+      expect(runtime.handlePayload(movePayload(5, 6))).toBe(true); // never moved locally
+      runtime.drawLocalMove(100, 100);
+      expect(runtime.handlePayload(movePayload(300, 200))).toBe(false);
+      vi.advanceTimersByTime(249);
+      expect(positions().at(-1)).toEqual([100, 100]);
+      vi.advanceTimersByTime(1);
+      expect(positions().at(-1)).toEqual([300, 200]);
+      vi.advanceTimersByTime(1000);
+      expect(runtime.handlePayload(movePayload(310, 210))).toBe(true);
+      expect(positions().at(-1)).toEqual([310, 210]);
+      vi.useRealTimers();
+    });
+
+    it('drops a deferred report on reset', () => {
+      const { runtime, positions } = createTimed();
+      runtime.drawLocalMove(1, 2);
+      runtime.handlePayload(movePayload(7, 8));
+      runtime.reset();
+      vi.advanceTimersByTime(1000);
+      expect(positions()).toEqual([[1, 2]]);
+      expect(runtime.handlePayload(movePayload(9, 9))).toBe(true);
+      vi.useRealTimers();
+    });
+  });
 });

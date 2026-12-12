@@ -1,8 +1,9 @@
 //! Two-pass per-tile video classification with motion features,
 //! bounding-box stability, and hysteresis scoring.
 
+use super::classification_hashes::ClassificationHashes;
 use crate::capture::ffmpeg::CaptureRegion;
-use crate::region::hash_tile_region;
+use crate::capture::region::PixelRect;
 use crate::tiles;
 use crate::video_classify::{
     bbox_center_shift, bbox_iou, compute_tile_motion_features, is_photo_like_tile,
@@ -20,6 +21,7 @@ impl super::TileCaptureThread {
         &mut self,
         rgba: &[u8],
         stride: usize,
+        verified_region: Option<PixelRect>,
         cdp_video_region_hint: Option<CaptureRegion>,
         cdp_hint_tile_bounds: Option<(u16, u16, u16, u16)>,
         video_enter_score: i8,
@@ -33,7 +35,26 @@ impl super::TileCaptureThread {
         min_video_bbox_height_tiles: u16,
         min_video_bbox_area_ratio: f32,
     ) -> ClassifyResult {
+        // In lossless-only mode the grid is born/reset Static and no code can
+        // latch video tiles. Avoid hashing/copying every tile on every frame
+        // for a classifier whose output is disabled. The emitter still hashes
+        // the actual dirty tiles, so cache/damage correctness is unchanged.
+        if !self.video_classification_enabled {
+            return ClassifyResult {
+                latched_video_tiles: Vec::new(),
+                cdp_motion_tiles: 0,
+                work: Default::default(),
+            };
+        }
         let prev_for_analysis = self.prev_frame.as_deref();
+        let mut hashes = ClassificationHashes::new(
+            self.damage_analysis,
+            cdp_video_region_hint.is_none() && cdp_hint_tile_bounds.is_none(),
+            verified_region,
+            rgba,
+            prev_for_analysis,
+            stride,
+        );
         // ── Per-tile change detection (two-pass) ─────────────
         // Pass 1: hash each tile, extract motion features for changed
         // tiles, identify video candidates, compute candidate bbox.
@@ -55,8 +76,7 @@ impl super::TileCaptureThread {
                 let ty = row as usize * self.tile_size as usize;
                 let tw = (self.tile_size as usize).min(self.screen_w as usize - tx);
                 let th = (self.tile_size as usize).min(self.screen_h as usize - ty);
-                let hash = hash_tile_region(&rgba, stride, tx, ty, tw, th);
-                let changed = self.prev_hashes[idx] != 0 && hash != self.prev_hashes[idx];
+                let (hash, changed) = hashes.resolve((tx, ty, tw, th), self.prev_hashes[idx]);
                 self.changed_mask[idx] = changed;
 
                 if changed
@@ -242,6 +262,7 @@ impl super::TileCaptureThread {
         ClassifyResult {
             latched_video_tiles,
             cdp_motion_tiles,
+            work: hashes.work(),
         }
     }
 }

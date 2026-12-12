@@ -1,3 +1,5 @@
+import { resolveScrollCopyRect } from './scroll-copy-rect.js';
+
 export type CanvasScrollCopyRequest = {
   ctx: CanvasRenderingContext2D;
   dx: number;
@@ -37,52 +39,23 @@ export class CanvasScrollCopyRenderer {
       screenH,
     } = request;
     const canvas = ctx.canvas as HTMLCanvasElement;
-    const tx = -dx || 0;
-    const ty = -dy || 0;
-    const hasRegion = regionTop !== 0 || regionBottom !== screenH || regionRight !== screenW;
-
-    if (hasRegion) {
-      const regionWidth = regionRight;
-      const regionHeight = regionBottom - regionTop;
-      if (regionWidth <= 0 || regionHeight <= 0) {
-        return false;
-      }
-
-      if (this.ensureScratchCanvas(canvas.width, canvas.height) && this.scratchCanvas && this.scratchContext) {
-        this.scratchContext.clearRect(0, 0, canvas.width, canvas.height);
-        this.scratchContext.drawImage(
-          canvas,
-          0, regionTop, regionWidth, regionHeight,
-          0, 0, regionWidth, regionHeight,
-        );
-
-        const sourceX = Math.max(0, -tx);
-        const sourceY = Math.max(0, -ty);
-        const destinationX = Math.max(0, tx);
-        const destinationY = regionTop + Math.max(0, ty);
-        const sourceWidth = regionWidth - Math.abs(tx);
-        const sourceHeight = regionHeight - Math.abs(ty);
-
-        if (sourceWidth > 0 && sourceHeight > 0) {
-          ctx.drawImage(
-            this.scratchCanvas,
-            sourceX, sourceY, sourceWidth, sourceHeight,
-            destinationX, destinationY, sourceWidth, sourceHeight,
-          );
-        }
-      }
-
-      return true;
-    }
+    const rect = resolveScrollCopyRect({ canvasWidth: canvas.width, canvasHeight: canvas.height,
+      dx, dy, regionTop, regionBottom, regionRight, screenW, screenH });
+    if (!rect) return false;
+    const { sourceX, sourceY, destinationX, destinationY, width, height } = rect;
 
     if (this.ensureScratchCanvas(canvas.width, canvas.height) && this.scratchCanvas && this.scratchContext) {
-      this.scratchContext.clearRect(0, 0, canvas.width, canvas.height);
-      this.scratchContext.drawImage(canvas, 0, 0);
-      ctx.drawImage(this.scratchCanvas, tx, ty);
+      // Only the surviving intersection is read or cleared. Exposed pixels
+      // are supplied by the batch's repair tiles, never by a stale scratch area.
+      this.scratchContext.clearRect(0, 0, width, height);
+      this.scratchContext.drawImage(canvas, sourceX, sourceY, width, height, 0, 0, width, height);
+      ctx.drawImage(this.scratchCanvas, 0, 0, width, height, destinationX, destinationY, width, height);
       return true;
     }
 
-    ctx.drawImage(canvas, tx, ty);
+    // Canvas drawImage snapshots an overlapping same-canvas source. Preserve
+    // regional scroll correctness even when a scratch context cannot be made.
+    ctx.drawImage(canvas, sourceX, sourceY, width, height, destinationX, destinationY, width, height);
     return true;
   }
 

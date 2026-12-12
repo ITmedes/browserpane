@@ -119,4 +119,24 @@ describe('WebGLTextureSourceRenderer', () => {
     renderer.destroy();
     expect(gl.deleteTexture).toHaveBeenCalledWith({ id: 'texture-1' });
   });
+
+  it('retains immutable tile uploads without caching mutable canvas/video draws', () => {
+    const gl = createTextureGl() as any;
+    const renderer = new WebGLTextureSourceRenderer(gl, {
+      program: {} as WebGLProgram, vao: {} as WebGLVertexArrayObject,
+      uRect: {} as WebGLUniformLocation, uMode: {} as WebGLUniformLocation,
+    });
+    const source = { width: 2, height: 2 } as ImageBitmap;
+    renderer.drawTile(0, 0, 2, 2, source);
+    renderer.drawTile(2, 2, 2, 2, source);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(1);
+    renderer.draw(0, 0, 2, 2, source);
+    renderer.draw(0, 0, 2, 2, source);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(3);
+    renderer.clearTileCache();
+    renderer.drawTile(0, 0, 2, 2, source);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(4);
+    renderer.destroy();
+    expect(gl.deleteTexture).toHaveBeenCalledTimes(3);
+  });
 });

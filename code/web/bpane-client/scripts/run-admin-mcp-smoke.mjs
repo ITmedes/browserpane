@@ -99,6 +99,7 @@ async function createAndConnectSession(page, options) {
 async function clickMcpAction(page, options, testId, status) {
   await waitForEnabled(page.getByTestId(testId), options, `admin ${testId}`);
   await page.getByTestId(testId).click();
+  await page.getByTestId('mcp-busy').waitFor({ state: 'hidden', timeout: options.connectTimeoutMs });
   await waitForMcpStatus(page, options, status);
 }
 

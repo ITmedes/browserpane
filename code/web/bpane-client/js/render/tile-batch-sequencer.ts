@@ -10,10 +10,14 @@ export class TileBatchSequencer {
   private flushChain: Promise<void> = Promise.resolve();
   private lastAppliedFrameSeq: number | null = null;
   private epoch = 0;
+  private failed = false;
+
+  constructor(private readonly onError?: (error: unknown, batch: QueuedTileBatch) => void) {}
 
   invalidate(): void {
     this.epoch++;
     this.lastAppliedFrameSeq = null;
+    this.failed = false;
   }
 
   reset(): void {
@@ -64,7 +68,22 @@ export class TileBatchSequencer {
         return;
       }
 
-      const completed = await applyBatch(batch);
+      let completed: boolean;
+      try {
+        completed = await applyBatch(batch);
+      } catch (error) {
+        if (batch.epoch === this.epoch) {
+          // A partially drawn delta cannot be rolled back. Do not apply later
+          // scroll copies against it; request a fresh session/grid instead.
+          this.failed = true;
+          try {
+            this.onError?.(error, batch);
+          } catch {
+            // An observer must not poison the serialization promise forever.
+          }
+        }
+        return;
+      }
       if (!completed) {
         return;
       }
@@ -80,7 +99,7 @@ export class TileBatchSequencer {
   }
 
   private canStartBatch(frameSeq: number, epoch: number): boolean {
-    return epoch === this.epoch && this.isNewerFrameSeq(frameSeq);
+    return !this.failed && epoch === this.epoch && this.isNewerFrameSeq(frameSeq);
   }
 
   private isNewerFrameSeq(seq: number): boolean {

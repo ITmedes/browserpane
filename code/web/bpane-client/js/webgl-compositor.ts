@@ -5,7 +5,11 @@
  * drawn via a minimal vertex + fragment shader pair.
  *
  * Design:
- * - A single reusable texture is uploaded per tile draw (texImage2D).
+ * - Decoded tiles of up to 64×64 pixels share one atlas texture and are drawn
+ *   with one instanced draw per flush (render/webgl-tile-atlas.ts); larger or
+ *   scaled tiles retain textures in a bounded GPU LRU.
+ * - Every other draw, copy, clear and resize first flushes queued tile draws.
+ * - Mutable sources use a separate reusable texture, uploaded on every draw.
  * - Solid-color fills use a uniform color (no texture upload).
  * - Scroll copies use a framebuffer blit approach (read to temp texture, redraw shifted).
  * - preserveDrawingBuffer: true — tiles are drawn incrementally, not redrawn every frame.
@@ -20,7 +24,9 @@ import {
 import { WebGLCachedVideoRenderer } from './render/webgl-cached-video-renderer.js';
 import { WebGLScrollCopyRenderer } from './render/webgl-scroll-copy-renderer.js';
 import { WebGLTextureSourceRenderer } from './render/webgl-texture-source-renderer.js';
+import { WebGLTileAtlas } from './render/webgl-tile-atlas.js';
 import { createWebGLTileProgram } from './render/webgl-tile-program.js';
+import { PresentationDamage } from './render/presentation-damage.js';
 
 export type {
   RenderBackend,
@@ -50,6 +56,7 @@ export class WebGLTileRenderer {
   private cachedVideoRenderer: WebGLCachedVideoRenderer;
   private scrollCopyRenderer: WebGLScrollCopyRenderer;
   private textureSourceRenderer: WebGLTextureSourceRenderer;
+  private atlas: WebGLTileAtlas | null;
 
   // Current canvas dimensions (set via resize())
   private canvasW = 0;
@@ -58,6 +65,7 @@ export class WebGLTileRenderer {
   constructor(gl: WebGL2RenderingContext, info: WebGLContextInfo = detectContextInfo(gl)) {
     this.gl = gl;
     this.info = info;
+    PresentationDamage.mark(gl.canvas);
 
     const tileProgram = createWebGLTileProgram(gl);
     this.program = tileProgram.program;
@@ -88,6 +96,9 @@ export class WebGLTileRenderer {
 
     // Clear color
     gl.clearColor(0, 0, 0, 1);
+
+    // Null where the context cannot run the atlas program: every tile takes the per-tile path.
+    this.atlas = WebGLTileAtlas.tryCreate(gl);
   }
 
   /** WebGL renderer diagnostics for the active context. */
@@ -120,6 +131,8 @@ export class WebGLTileRenderer {
 
   /** Update viewport and resolution uniform after canvas resize. */
   resize(width: number, height: number): void {
+    this.flush();
+    this.atlas?.resize(width, height);
     this.canvasW = width;
     this.canvasH = height;
     this.cachedVideoRenderer.resize(height);
@@ -128,10 +141,12 @@ export class WebGLTileRenderer {
     gl.viewport(0, 0, width, height);
     gl.useProgram(this.program);
     gl.uniform2f(this.uResolution, width, height);
+    PresentationDamage.notify(gl.canvas, 0, 0, width, height, 'reset');
   }
 
   /** Draw a solid-color rectangle at pixel coordinates. */
   drawFill(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number): void {
+    this.flush();
     const gl = this.gl;
     gl.useProgram(this.program);
     gl.bindVertexArray(this.vao);
@@ -140,16 +155,49 @@ export class WebGLTileRenderer {
     gl.uniform4f(this.uColor, r / 255, g / 255, b / 255, a);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.bindVertexArray(null);
+    PresentationDamage.notify(gl.canvas, x, y, w, h);
   }
 
   /** Draw a tile from ImageData at pixel coordinates. */
-  drawTileImageData(x: number, y: number, w: number, h: number, imageData: ImageData): void {
-    this.textureSourceRenderer.draw(x, y, w, h, imageData);
+  drawTileImageData(x: number, y: number, w: number, h: number, imageData: ImageData, retain = true): void {
+    if (this.atlas?.accepts(x, y, w, h, imageData)) {
+      // Zero-hash repair/edge tiles (retain = false) use one-shot atlas slots.
+      this.atlas.draw(x, y, imageData, retain);
+    } else if (retain) {
+      this.flush();
+      this.textureSourceRenderer.drawTile(x, y, w, h, imageData);
+    } else {
+      // Zero-hash repair/edge tiles are one-shot pixels, not reusable content.
+      this.flush();
+      this.textureSourceRenderer.draw(x, y, w, h, imageData);
+    }
+    PresentationDamage.notify(this.gl.canvas, x, y, w, h);
   }
 
   /** Draw a tile from an ImageBitmap at pixel coordinates (zero-copy on Chrome). */
   drawTileImageBitmap(x: number, y: number, w: number, h: number, bitmap: ImageBitmap): void {
-    this.textureSourceRenderer.draw(x, y, w, h, bitmap);
+    if (this.atlas?.accepts(x, y, w, h, bitmap)) {
+      this.atlas.draw(x, y, bitmap, true);
+    } else {
+      this.flush();
+      this.textureSourceRenderer.drawTile(x, y, w, h, bitmap);
+    }
+    PresentationDamage.notify(this.gl.canvas, x, y, w, h);
+  }
+
+  /**
+   * Issue queued tile draws now. They are otherwise issued before any other
+   * draw of this renderer and at the end of the current task, before the page
+   * presents or reads the canvas; call this before reading pixels synchronously.
+   */
+  flush(): void {
+    this.atlas?.flush();
+  }
+
+  /** Drop GPU tile references on grid/session reset. Does not alter framebuffer. */
+  clearTileCache(): void {
+    this.atlas?.clear();
+    this.textureSourceRenderer.clearTileCache();
   }
 
   /**
@@ -157,7 +205,9 @@ export class WebGLTileRenderer {
    * The caller is responsible for closing the VideoFrame after this call.
    */
   drawVideoFrame(x: number, y: number, w: number, h: number, frame: VideoFrame): void {
+    this.flush();
     this.textureSourceRenderer.draw(x, y, w, h, frame);
+    PresentationDamage.notify(this.gl.canvas, x, y, w, h, 'video');
   }
 
   /**
@@ -173,7 +223,10 @@ export class WebGLTileRenderer {
    * Returns false if no video texture has been uploaded yet.
    */
   drawCachedVideo(x: number, y: number, w: number, h: number): boolean {
-    return this.cachedVideoRenderer.draw(x, y, w, h);
+    this.flush();
+    const drawn = this.cachedVideoRenderer.draw(x, y, w, h);
+    if (drawn) PresentationDamage.notify(this.gl.canvas, x, y, w, h, 'video');
+    return drawn;
   }
 
   /**
@@ -184,7 +237,10 @@ export class WebGLTileRenderer {
     srcX: number, srcY: number, srcW: number, srcH: number,
     dstX: number, dstY: number, dstW: number, dstH: number,
   ): boolean {
-    return this.cachedVideoRenderer.drawCropped(srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+    this.flush();
+    const drawn = this.cachedVideoRenderer.drawCropped(srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+    if (drawn) PresentationDamage.notify(this.gl.canvas, dstX, dstY, dstW, dstH, 'video');
+    return drawn;
   }
 
   /** Invalidate the cached video texture (e.g., on disconnect). */
@@ -197,7 +253,9 @@ export class WebGLTileRenderer {
    * at pixel coordinates. Useful for compositing the video overlay buffer.
    */
   drawTexImageSource(x: number, y: number, w: number, h: number, source: TexImageSource): void {
+    this.flush();
     this.textureSourceRenderer.draw(x, y, w, h, source);
+    PresentationDamage.notify(this.gl.canvas, x, y, w, h, 'video');
   }
 
   /**
@@ -214,6 +272,7 @@ export class WebGLTileRenderer {
     destX: number, destY: number, destW: number, destH: number,
     sourceWidth: number, sourceHeight: number,
   ): void {
+    this.flush();
     this.textureSourceRenderer.drawCropped(
       source,
       srcX,
@@ -227,6 +286,7 @@ export class WebGLTileRenderer {
       sourceWidth,
       sourceHeight,
     );
+    PresentationDamage.notify(this.gl.canvas, destX, destY, destW, destH, 'video');
   }
 
   /**
@@ -246,6 +306,7 @@ export class WebGLTileRenderer {
     screenW: number,
     screenH: number,
   ): void {
+    this.flush();
     this.scrollCopyRenderer.scrollCopy({
       canvasWidth: this.canvasW,
       canvasHeight: this.canvasH,
@@ -257,16 +318,24 @@ export class WebGLTileRenderer {
       screenW,
       screenH,
     });
+    // Invalidate the whole copy region, including exposed repair strips.
+    PresentationDamage.notify(this.gl.canvas, 0, regionTop,
+      regionRight || screenW, regionBottom - regionTop, 'scroll');
   }
 
   /** Clear the entire canvas. */
   clear(): void {
+    this.flush();
     this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+    PresentationDamage.notify(this.gl.canvas, 0, 0, this.canvasW, this.canvasH, 'reset');
   }
 
   /** Release GPU resources. Call on disconnect/cleanup. */
   destroy(): void {
     const gl = this.gl;
+    PresentationDamage.notify(gl.canvas, 0, 0, this.canvasW, this.canvasH, 'reset');
+    this.atlas?.destroy();
+    this.atlas = null;
     this.cachedVideoRenderer.destroy();
     this.scrollCopyRenderer.destroy();
     this.textureSourceRenderer.destroy();

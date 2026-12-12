@@ -42,10 +42,18 @@ type CacheHitTileRendererLike = {
 
 type QoiTileRendererLike = {
   draw(args: Parameters<QoiTileRenderer['draw']>[0]): QoiTileDrawResult;
+  decode?(data: Uint8Array): ReturnType<QoiTileRenderer['decode']>;
 };
 
 type ZstdTileRendererLike = {
   draw(args: Parameters<ZstdTileRenderer['draw']>[0]): ZstdTileDrawResult;
+  decode?(data: Uint8Array): ReturnType<ZstdTileRenderer['decode']>;
+};
+
+/** Pure payload decoders of the active renderers, for decoding ahead of a batch. */
+export type TilePayloadDecoders = {
+  qoi?: (data: Uint8Array) => ReturnType<QoiTileRenderer['decode']>;
+  zstd?: (data: Uint8Array) => ReturnType<ZstdTileRenderer['decode']>;
 };
 
 type CanvasScrollCopyRendererLike = {
@@ -93,17 +101,28 @@ export class TileDrawRuntime {
     return this.stats;
   }
 
+  getPayloadDecoders(): TilePayloadDecoders {
+    const qoi = this.qoiTileRenderer, zstd = this.zstdTileRenderer;
+    return {
+      qoi: qoi.decode ? (data) => qoi.decode!(data) : undefined,
+      zstd: zstd.decode ? (data) => zstd.decode!(data) : undefined,
+    };
+  }
+
   setContext(ctx: CanvasRenderingContext2D | null): void {
     this.ctx = ctx;
   }
 
   setWebGLRenderer(renderer: WebGLTileRenderer | null): void {
+    if (this.glRenderer !== renderer) this.glRenderer?.clearTileCache?.();
     this.glRenderer = renderer;
   }
 
   hasWebGL(): boolean {
     return this.glRenderer !== null;
   }
+
+  hasOutput(): boolean { return this.ctx !== null || this.glRenderer !== null; }
 
   getGridConfig(): TileGridConfig | null {
     return this.gridConfig;
@@ -122,6 +141,7 @@ export class TileDrawRuntime {
   }
 
   applyGridConfig(config: TileGridConfig): void {
+    this.glRenderer?.clearTileCache?.();
     this.gridConfig = config;
     this.cache.clear();
     this.gridOffsetX = 0;
@@ -130,6 +150,7 @@ export class TileDrawRuntime {
   }
 
   reset(): void {
+    this.glRenderer?.clearTileCache?.();
     this.cache.clear();
     this.gridConfig = null;
     this.gridOffsetX = 0;
@@ -224,7 +245,8 @@ export class TileDrawRuntime {
     }
   }
 
-  drawQoi(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean): void {
+  drawQoi(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean, frameSeq = 0,
+    predecoded?: ReturnType<QoiTileRenderer['decode']>): void {
     const result = this.qoiTileRenderer.draw({
       cache: this.cache,
       hash,
@@ -233,6 +255,7 @@ export class TileDrawRuntime {
       ctx: this.ctx,
       glRenderer: this.glRenderer,
       shouldDraw,
+      predecoded,
     });
 
     if (result.kind === 'drawn' || result.kind === 'cached') {
@@ -243,16 +266,18 @@ export class TileDrawRuntime {
       if (result.kind === 'cached') {
         return;
       }
-      this.stats.qoiDecodes++;
+      if (!result.redundant) this.stats.qoiDecodes++;
       return;
     }
 
     if (result.kind === 'miss') {
       this.stats.cacheMisses++;
+      this.onCacheMiss?.({ frameSeq, col, row, hash });
     }
   }
 
-  drawZstd(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean): void {
+  drawZstd(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean, frameSeq = 0,
+    predecoded?: ReturnType<ZstdTileRenderer['decode']>): void {
     const result = this.zstdTileRenderer.draw({
       cache: this.cache,
       hash,
@@ -261,6 +286,7 @@ export class TileDrawRuntime {
       ctx: this.ctx,
       glRenderer: this.glRenderer,
       shouldDraw,
+      predecoded,
     });
 
     if (result.kind === 'drawn' || result.kind === 'cached') {
@@ -271,12 +297,13 @@ export class TileDrawRuntime {
       if (result.kind === 'cached') {
         return;
       }
-      this.stats.zstdDecodes++;
+      if (!result.redundant) this.stats.zstdDecodes++;
       return;
     }
 
     if (result.kind === 'miss') {
       this.stats.cacheMisses++;
+      this.onCacheMiss?.({ frameSeq, col, row, hash });
     }
   }
 

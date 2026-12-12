@@ -37,6 +37,7 @@ async fn bootstrap_write_failure_removes_admitted_registry_client() {
             socket_path.to_str().unwrap(),
             BrowserClientRole::Interactive,
             true,
+            false,
         )
         .await
         .unwrap();

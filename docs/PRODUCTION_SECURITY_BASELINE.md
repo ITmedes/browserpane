@@ -218,3 +218,20 @@ by the operator.
 
 Passing this checklist is necessary but not sufficient for formal compliance,
 security certification, HA, residency, or enterprise-readiness claims.
+
+## Browser transport import boundary
+
+The [Hermes browser import](HERMES_BROWSER_IMPORT_PLAN.md) preserves owner
+and restricted-viewer authorization. Admission now bounds concurrent handshakes
+and deadlines; delivery queues and tile-group expansion have explicit size
+bounds. Group fallback applies the same per-frame capability checks. Disconnect
+cleanup releases only the inputs tracked for that connection.
+
+`GET /viewer-presence` exposes aggregate counts only to loopback peers and
+refuses requests without peer metadata. Do not route it through a public
+colocated proxy, which would mask remote callers as loopback. `--api-bind` can
+isolate the HTTP listener without moving WebTransport; its default is unchanged.
+Optional hidden-viewer picture pause does not suspend browser processes or
+workflows. No new credential, persistence, browsing-content log, or retention
+contract is introduced. GPU-tail/external-X11 deployment is unsupported here
+until the separate native worker and launch/security policy are qualified.

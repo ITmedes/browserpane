@@ -24,6 +24,25 @@ const METADATA = {
 };
 
 describe('OidcAuthClient', () => {
+  it('retains the browser receiver for default OIDC metadata requests', async () => {
+    vi.stubGlobal('fetch', function (this: unknown) {
+      if (this !== globalThis) throw new TypeError('Illegal invocation');
+      return Promise.resolve(new Response(JSON.stringify(METADATA), {
+        headers: { 'content-type': 'application/json' },
+      }));
+    });
+    try {
+      const client = OidcAuthClientFactory.create({
+        config: CONFIG, tokenStore: new BrowserTokenStore(new MemoryStorage()),
+      });
+      const url = new URL(await client.buildLoginUrl(new URL('https://pane.test/admin-new/')));
+      expect(url.origin).toBe(new URL(ISSUER).origin);
+      expect(url.searchParams.get('client_id')).toBe(CLIENT_ID);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   let fixture: OidcTokenFixture;
 
   beforeAll(async () => {

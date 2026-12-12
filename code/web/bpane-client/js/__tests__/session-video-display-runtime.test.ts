@@ -21,6 +21,143 @@ function flushAnimationFrame(callback: FrameRequestCallback | null): void {
 }
 
 describe('SessionVideoDisplayRuntime', () => {
+  describe.each(['webgl2', 'canvas2d'] as const)('reliable video-region lifetime (%s)', (backend) => {
+    function setup() {
+      let callback: FrameRequestCallback | null = null;
+      let region: { x: number; y: number; w: number; h: number } | null = { x: 10, y: 20, w: 30, h: 40 };
+      const draw = vi.fn();
+      const upload = vi.fn();
+      const runtime = new SessionVideoDisplayRuntime({
+        canvas: { width: 320, height: 180 } as HTMLCanvasElement,
+        ctx: backend === 'canvas2d' ? { drawImage: draw } as unknown as CanvasRenderingContext2D : null,
+        glRenderer: backend === 'webgl2' ? { uploadVideoFrame: upload, drawCachedVideo: draw, drawCachedVideoCropped: draw } : null,
+        getGridConfig: () => ({ tileSize: 64, cols: 5, rows: 3, screenW: 320, screenH: 180 }),
+        getVideoRegion: () => region,
+        createCanvas: () => ({ width: 0, height: 0, getContext: () => ({ drawImage: upload }) }) as unknown as HTMLCanvasElement,
+        requestAnimationFrameFn: (next) => { callback = next; return 1; },
+        now: () => 100,
+      });
+      runtime.start();
+      return {
+        runtime, draw, upload,
+        flush: () => flushAnimationFrame(callback),
+        setRegion: (next: typeof region) => { region = next; },
+        frame: () => ({ close: vi.fn(), displayWidth: 30, displayHeight: 40 }) as unknown as VideoFrame,
+      };
+    }
+
+    it('renders a matching active tile region', () => {
+      const test = setup();
+      const frame = test.frame();
+      test.runtime.handleDecodedFrame(frame, createTileInfo());
+      test.flush();
+      expect(test.upload).toHaveBeenCalledOnce();
+      expect(test.draw).toHaveBeenCalledOnce();
+      expect(frame.close).toHaveBeenCalledOnce();
+    });
+
+    it('counts decoded output, superseding, commits and retirement separately', () => {
+      const test = setup();
+      const first = test.frame();
+      const second = test.frame();
+      test.runtime.handleDecodedFrame(first, createTileInfo());
+      test.runtime.handleDecodedFrame(second, createTileInfo());
+      test.flush();
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(second.close).not.toHaveBeenCalled();
+      test.flush();
+      expect(second.close).toHaveBeenCalledOnce();
+      expect(test.runtime.getPresentationStats()).toMatchObject({
+        decodedOutputs: 2, supersededFrames: 0, textureCommits: 2, rejectedFrames: 0,
+      });
+      test.setRegion(null);
+      test.runtime.markDirty();
+      test.flush();
+      test.runtime.handleDecodedFrame(test.frame(), createTileInfo());
+      expect(test.runtime.getPresentationStats()).toMatchObject({
+        decodedOutputs: 3, textureCommits: 2, rejectedFrames: 1, overlayClears: 1,
+      });
+      const copy = test.runtime.getPresentationStats();
+      copy.textureCommits = 999;
+      expect(test.runtime.getPresentationStats().textureCommits).toBe(2);
+    });
+
+    it('rejects a pre-resize frame even when its crop rectangle is unchanged', () => {
+      const test = setup();
+      const frame = test.frame();
+      test.runtime.handleDecodedFrame(frame, { ...createTileInfo(), screenW: 640 });
+      test.flush();
+      expect(frame.close).toHaveBeenCalledOnce();
+      expect(test.upload).not.toHaveBeenCalled();
+      expect(test.draw).not.toHaveBeenCalled();
+    });
+
+    it.each([null, createTileInfo()])('closes late decoded frames after a lossless exit without upload (%s)', (tileInfo) => {
+      const test = setup();
+      test.setRegion(null);
+      const frame = test.frame();
+      test.runtime.handleDecodedFrame(frame, tileInfo);
+      test.flush();
+      expect(frame.close).toHaveBeenCalledOnce();
+      expect(test.upload).not.toHaveBeenCalled();
+      expect(test.draw).not.toHaveBeenCalled();
+    });
+
+    it('closes a pending frame when the region exits before the next RAF', () => {
+      const test = setup();
+      const frame = test.frame();
+      test.runtime.handleDecodedFrame(frame, createTileInfo());
+      test.setRegion(null);
+      test.flush();
+      expect(frame.close).toHaveBeenCalledOnce();
+      expect(test.upload).not.toHaveBeenCalled();
+      expect(test.draw).not.toHaveBeenCalled();
+    });
+
+    it('does not resurrect a cached tile after exit, repair and same-region re-entry', () => {
+      const test = setup();
+      test.runtime.handleDecodedFrame(test.frame(), createTileInfo());
+      test.flush();
+      test.draw.mockClear();
+      test.setRegion(null);
+      test.runtime.markDirty();
+      test.flush();
+      test.setRegion({ x: 10, y: 20, w: 30, h: 40 });
+      test.runtime.markDirty();
+      test.flush();
+      expect(test.draw).not.toHaveBeenCalled();
+      test.runtime.handleDecodedFrame(test.frame(), createTileInfo());
+      test.flush();
+      expect(test.draw).toHaveBeenCalledOnce();
+    });
+
+    it('rejects obsolete tile geometry at receive and again before upload', () => {
+      const test = setup();
+      const pending = test.frame();
+      test.runtime.handleDecodedFrame(pending, createTileInfo());
+      test.setRegion({ x: 20, y: 20, w: 30, h: 40 });
+      test.flush();
+      const late = test.frame();
+      test.runtime.handleDecodedFrame(late, createTileInfo());
+      test.flush();
+      expect(pending.close).toHaveBeenCalledOnce();
+      expect(late.close).toHaveBeenCalledOnce();
+      expect(test.upload).not.toHaveBeenCalled();
+      expect(test.draw).not.toHaveBeenCalled();
+    });
+
+    it('does not redraw a cached tile over the repaired old geometry', () => {
+      const test = setup();
+      test.runtime.handleDecodedFrame(test.frame(), createTileInfo());
+      test.flush();
+      test.draw.mockClear();
+      test.setRegion({ x: 20, y: 20, w: 30, h: 40 });
+      test.runtime.markDirty();
+      test.flush();
+      expect(test.draw).not.toHaveBeenCalled();
+    });
+  });
+
   it('uploads decoded frames to WebGL and redraws the cached tile region', () => {
     let rafCallback: FrameRequestCallback | null = null;
     const requestAnimationFrameFn = vi.fn((callback: FrameRequestCallback) => {
@@ -184,7 +321,7 @@ describe('SessionVideoDisplayRuntime', () => {
     expect(glRenderer.drawCachedVideo).not.toHaveBeenCalled();
   });
 
-  it('closes superseded pending frames and clears pending overlay state on reset', () => {
+  it('retains a brief burst and closes every pending frame on reset', () => {
     let rafCallback: FrameRequestCallback | null = null;
     const requestAnimationFrameFn = vi.fn((callback: FrameRequestCallback) => {
       rafCallback = callback;
@@ -218,12 +355,13 @@ describe('SessionVideoDisplayRuntime', () => {
     runtime.start();
     runtime.handleDecodedFrame(first, createTileInfo());
     runtime.handleDecodedFrame(second, createTileInfo());
-    expect(first.close).toHaveBeenCalledOnce();
+    expect(first.close).not.toHaveBeenCalled();
 
     runtime.clearVideoOverlay();
     flushAnimationFrame(rafCallback);
 
     expect(second.close).toHaveBeenCalledOnce();
+    expect(first.close).toHaveBeenCalledOnce();
     expect(glRenderer.uploadVideoFrame).not.toHaveBeenCalled();
     expect(glRenderer.drawCachedVideo).not.toHaveBeenCalled();
   });

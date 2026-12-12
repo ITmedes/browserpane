@@ -105,7 +105,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/registry
             target
-          key: rust-1.93.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: rust-1.94.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - name: Cache cargo-llvm-cov
         id: llvm-cov-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9

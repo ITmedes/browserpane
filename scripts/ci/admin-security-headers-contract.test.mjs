@@ -7,8 +7,8 @@ import { AdminSecurityHeaderContract } from '../security/admin-security-header-c
 const NGINX_CONFIG = new URL('../../deploy/nginx.conf', import.meta.url);
 const HEADER_CONFIG = new URL('../../deploy/nginx-admin-security-headers.conf', import.meta.url);
 const DOCKERFILE = new URL('../../deploy/Dockerfile.web', import.meta.url);
-const COMPAT_CONFIG = new URL('../../code/web/bpane-admin/svelte.config.js', import.meta.url);
-const NEW_CONFIG = new URL('../../code/web/bpane-admin-unified/svelte.config.js', import.meta.url);
+const COMPAT_CONFIG = new URL('../../code/web/bpane-admin/vite.config.ts', import.meta.url);
+const NEW_CONFIG = new URL('../../code/web/bpane-admin-unified/vite.config.ts', import.meta.url);
 const INCLUDE = 'include /etc/nginx/snippets/admin-security-headers.conf;';
 
 test('admin routes and the promoted root share the hardened response policy', async () => {

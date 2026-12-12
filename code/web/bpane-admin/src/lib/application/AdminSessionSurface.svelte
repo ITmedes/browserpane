@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { AdminRequestCoordinator } from './admin-request-coordinator';
   import type { AdminEventClient, AdminEventConnectionStatus } from '../api/admin-event-client';
   import type {
     AdminMcpDelegationSnapshot,
@@ -70,6 +71,8 @@
   let egressProfiles = $state<readonly EgressProfileResource[]>([]);
   let identityAccessReview = $state<IdentityAccessReviewResponse | null>(null);
   let selectedSession = $state<SessionResource | null>(null);
+  const sessionRefreshes = new AdminRequestCoordinator();
+  onDestroy(() => sessionRefreshes.invalidate());
   let sessionsLoading = $state(false);
   let sessionsError = $state<string | null>(null);
   let templatesLoading = $state(false);
@@ -497,18 +500,28 @@
     }
   }
   async function refreshSelectedSession(options: { readonly showGlobalError?: boolean } = {}): Promise<void> {
-    if (!selectedSession) return;
+    const sessionId = selectedSession?.id;
+    if (!sessionId) return;
+    const request = sessionRefreshes.begin(sessionId, 'refresh');
+    if (!request) return;
     sessionsLoading = true;
     sessionsError = null;
-    try { upsertSession(await controlClient.getSession(selectedSession.id)); }
+    try {
+      const session = await controlClient.getSession(sessionId);
+      if (sessionRefreshes.isCurrent(request, selectedSession?.id ?? '')) upsertSession(session);
+    }
     catch (error) {
+      if (!sessionRefreshes.isCurrent(request, selectedSession?.id ?? '')) return;
       sessionsError = errorMessage(error);
       if (options.showGlobalError) {
         showGlobalMessage('warning', 'Session refresh failed', sessionsError);
       }
       throw error;
     }
-    finally { sessionsLoading = false; }
+    finally {
+      if (sessionRefreshes.isCurrent(request, selectedSession?.id ?? '')) sessionsLoading = false;
+      sessionRefreshes.finish(request);
+    }
   }
   async function refreshSelectedSessionInBackground(): Promise<void> {
     try {
@@ -678,6 +691,9 @@
       browserError = null;
       browserStatus = 'Disconnected';
     }
+    sessionRefreshes.invalidate();
+    sessionsLoading = false;
+    sessionsError = null;
     selectedSession = nextSession;
     if (disconnectForSwitch && previousLiveSessionId) {
       showGlobalMessage(

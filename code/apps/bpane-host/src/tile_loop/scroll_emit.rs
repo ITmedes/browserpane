@@ -31,6 +31,25 @@ impl super::TileCaptureThread {
         scroll_thin_mode_residual_ratio: f32,
         scroll_thin_repair_quiet_frames: u8,
     ) -> ScrollEmitResult {
+        self.refresh_full_emit_coords();
+        // A recovery capture is independent of the client's previous canvas.
+        // Residual equality proves only server pixels, not that the client has
+        // them; never overwrite this full repair with a scroll-pruned set.
+        if force_refresh {
+            self.scroll_thin_mode_active = false;
+            self.scroll_residual_was_active = false;
+            let residual = super::scroll_residual::ScrollResidualResult::forced_refresh(
+                self.build_dirty_set(true),
+            );
+            return self.send_scroll_frames(
+                detected_scroll_frame,
+                pending_scrolls,
+                pending_scroll_dy_sum,
+                input_scroll_dir,
+                cdp_scroll_dy_px,
+                residual,
+            );
+        }
         // Phase 1: Build dirty set from XDamage
         let all_dirty = if should_build_dirty_set_for_frame(
             self.prev_frame.is_some(),
@@ -96,6 +115,21 @@ mod tests {
         assert!(!should_build_dirty_set_for_frame(
             true,
             &Some(detected_scroll_frame())
+        ));
+    }
+
+    #[test]
+    fn forced_repair_keeps_all_tiles_and_forbids_scroll_reuse() {
+        let coords = vec![
+            crate::tiles::TileCoord::new(0, 0),
+            crate::tiles::TileCoord::new(0, 1),
+        ];
+        let result =
+            super::super::scroll_residual::ScrollResidualResult::forced_refresh(coords.clone());
+        assert_eq!(result.all_dirty, coords);
+        assert!(!crate::scroll::should_emit_scroll_copy(
+            result.scroll_residual_fallback_full,
+            result.scroll_saved_tiles_frame
         ));
     }
 }

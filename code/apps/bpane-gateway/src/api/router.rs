@@ -55,11 +55,13 @@ pub(crate) fn build_gateway_api_router(
     metrics: Arc<crate::metrics::GatewayMetrics>,
 ) -> Router {
     let session_manager = state.session_manager.clone();
+    let registry = state.registry.clone();
     let protected = build_api_router(state).route_layer(middleware::from_fn_with_state(
         lifecycle.clone(),
         reject_during_drain,
     ));
     let instrumented = health::health_routes(lifecycle, readiness)
+        .merge(presence::presence_routes(registry))
         .merge(protected)
         .layer(middleware::from_fn_with_state(
             metrics.clone(),

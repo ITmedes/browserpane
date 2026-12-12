@@ -32,7 +32,7 @@ export class AuthConfigClient {
 
   constructor(options: AuthConfigClientOptions) {
     this.#baseUrl = new URL(options.baseUrl);
-    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
   async load(): Promise<AuthConfig | null> {

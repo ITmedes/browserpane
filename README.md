@@ -260,6 +260,17 @@ unsupported, downgrade, duplicate, and wrong-order peers receive a fixed typed
 rejection without starting or joining the target runtime. Operators can reverse
 legacy disablement without changing credentials, APIs, or stored resources.
 
+### Imported browser and client improvements
+
+The host, gateway and TypeScript client include the paired
+[Hermes browser improvements](docs/HERMES_BROWSER_IMPORT_PLAN.md): scroll/cache
+repair, bounded video recovery and input release, faster QOI decoding, tile
+predecoding, a WebGL atlas, display controls and renderer fallback. Rebuild and
+upgrade all three together. The import also provides opt-in urgent audio/cursor
+streams, compressed tile groups and hidden-viewer picture pausing; deployment
+defaults remain unchanged. The separate Hermes agent and experimental native GPU
+runtime are not included. GPU-tail mode must remain disabled here.
+
 ## Local Development
 
 ### Recommended: Docker Compose
@@ -1513,6 +1524,12 @@ compatibility alias to the same implementation.
 
 ## Build, Unit Tests, And Local Smokes
 
+Compose image construction retries recognized apt/npm download failures at most
+twice (5 and 15 second backoff) through `scripts/ci/build-compose-images.mjs`.
+Startup, application tests, and cleanup remain fail-closed. Direct Docker runtime
+cleanup explicitly removes a stopped container if automatic removal times out,
+then verifies its absence. See [the daily failure correction plan](docs/COMPOSE_DAILY_FAILURE_FIX_PLAN.md).
+
 Build and unit checks do not require the compose stack. Package scripts named
 `smoke:*` expect the local compose stack and local auth flow to be available
 unless the script documents a narrower setup.
@@ -1628,6 +1645,12 @@ The dependency check scans `Cargo.lock` and every committed npm lockfile. It
 blocks RustSec vulnerabilities and npm critical/high findings unless
 `security/dependency-exceptions.json` contains an exact, unexpired approval;
 expired or stale approvals also fail the check.
+
+The current security refresh uses Rust 1.94.1, SQLx 0.9.1's PostgreSQL migration
+components, ZIP 9.0.5, SvelteKit 3, and Vitest 4 for the browser client. Migration
+SQL remains embedded in the gateway with unchanged SHA-384 checksums and SQLx
+locking/transaction handling. No dependency exceptions are currently required.
+See [dependency refresh decisions and validation](docs/DEPENDENCY_SAFETY_REFRESH_PLAN.md).
 
 Rust:
 

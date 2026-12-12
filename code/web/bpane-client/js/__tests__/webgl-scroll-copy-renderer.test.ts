@@ -18,6 +18,7 @@ function createScrollGl(): WebGL2RenderingContext {
     RGBA: 0x1908,
     UNSIGNED_BYTE: 0x1401,
     FRAMEBUFFER: 0x8D40,
+    FRAMEBUFFER_COMPLETE: 0x8CD5,
     COLOR_ATTACHMENT0: 0x8CE0,
     READ_FRAMEBUFFER: 0x8CA8,
     DRAW_FRAMEBUFFER: 0x8CA9,
@@ -30,6 +31,7 @@ function createScrollGl(): WebGL2RenderingContext {
     createFramebuffer: vi.fn(() => ({ id: `framebuffer-${++framebufferId}` })),
     bindFramebuffer: vi.fn(),
     framebufferTexture2D: vi.fn(),
+    checkFramebufferStatus: vi.fn(() => 0x8CD5),
     deleteFramebuffer: vi.fn(),
     blitFramebuffer: vi.fn(),
   } as unknown as WebGL2RenderingContext;
@@ -59,8 +61,8 @@ describe('WebGLScrollCopyRenderer', () => {
     expect(gl.createTexture).toHaveBeenCalledTimes(1);
     expect(gl.createFramebuffer).toHaveBeenCalledTimes(1);
     expect(gl.blitFramebuffer.mock.calls[0]).toEqual([
-      0, 160, 400, 416,
-      0, 160, 400, 416,
+      0, 224, 400, 416,
+      0, 224, 400, 416,
       gl.COLOR_BUFFER_BIT,
       gl.NEAREST,
     ]);
@@ -89,8 +91,8 @@ describe('WebGLScrollCopyRenderer', () => {
     });
 
     expect(gl.blitFramebuffer.mock.calls[0]).toEqual([
-      0, 0, 640, 480,
-      0, 0, 640, 480,
+      20, 10, 640, 480,
+      20, 10, 640, 480,
       gl.COLOR_BUFFER_BIT,
       gl.NEAREST,
     ]);
@@ -152,6 +154,7 @@ describe('WebGLScrollCopyRenderer', () => {
 
     expect(gl.createTexture).toHaveBeenCalledTimes(1);
     expect(gl.createFramebuffer).toHaveBeenCalledTimes(1);
+    expect(gl.checkFramebufferStatus).toHaveBeenCalledTimes(1);
 
     renderer.scrollCopy({
       canvasWidth: 800,
@@ -171,5 +174,42 @@ describe('WebGLScrollCopyRenderer', () => {
     renderer.destroy();
     expect(gl.deleteTexture).toHaveBeenCalledWith({ id: 'texture-2' });
     expect(gl.deleteFramebuffer).toHaveBeenCalledWith({ id: 'framebuffer-2' });
+  });
+
+  const request = { canvasWidth: 640, canvasHeight: 480, screenW: 640, screenH: 480,
+    dx: 0, dy: 32, regionTop: 64, regionBottom: 400, regionRight: 600 };
+
+  it.each(['texture', 'framebuffer', 'incomplete'] as const)('fails closed and disposes partial resources on %s allocation failure', (failure) => {
+    const gl = createScrollGl() as any;
+    if (failure === 'texture') gl.createTexture.mockReturnValue(null);
+    if (failure === 'framebuffer') gl.createFramebuffer.mockReturnValue(null);
+    if (failure === 'incomplete') gl.checkFramebufferStatus.mockReturnValue(0x8CD6);
+    const renderer = new WebGLScrollCopyRenderer(gl);
+    expect(() => renderer.scrollCopy(request)).toThrow(/scroll-copy/);
+    expect(gl.blitFramebuffer).not.toHaveBeenCalled();
+    expect(gl.bindFramebuffer).toHaveBeenLastCalledWith(gl.FRAMEBUFFER, null);
+    if (failure !== 'texture') expect(gl.deleteTexture).toHaveBeenCalledOnce();
+    if (failure === 'incomplete') expect(gl.deleteFramebuffer).toHaveBeenCalledOnce();
+    renderer.destroy();
+    if (failure !== 'texture') expect(gl.deleteTexture).toHaveBeenCalledOnce();
+  });
+
+  it('does not blit inverted rectangles or allocate scratch storage for large/empty scrolls', () => {
+    const gl = createScrollGl() as any;
+    const renderer = new WebGLScrollCopyRenderer(gl);
+    renderer.scrollCopy({ ...request, dy: 400 });
+    renderer.scrollCopy({ ...request, dx: 700 });
+    renderer.scrollCopy({ ...request, dx: 0, dy: 0 });
+    renderer.scrollCopy({ ...request, regionTop: 401 });
+    expect(gl.blitFramebuffer).not.toHaveBeenCalled();
+    expect(gl.createTexture).not.toHaveBeenCalled();
+  });
+
+  it('restores default framebuffers even if a blit throws', () => {
+    const gl = createScrollGl() as any;
+    gl.blitFramebuffer.mockImplementationOnce(() => { throw new Error('lost during blit'); });
+    expect(() => new WebGLScrollCopyRenderer(gl).scrollCopy(request)).toThrow('lost during blit');
+    expect(gl.bindFramebuffer).toHaveBeenLastCalledWith(gl.DRAW_FRAMEBUFFER, null);
+    expect(gl.bindFramebuffer).toHaveBeenCalledWith(gl.READ_FRAMEBUFFER, null);
   });
 });

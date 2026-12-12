@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { base } from '$app/paths';
+  import { resolve } from '$app/paths';
+  const base = resolve('/').replace(/\/$/, '');
   import { LogIn, LogOut, PanelRightClose, PanelRightOpen, UserRound } from 'lucide-svelte';
   import type { AuthSnapshot } from '../auth/oidc-types';
 

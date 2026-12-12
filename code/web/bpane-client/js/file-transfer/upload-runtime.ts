@@ -6,13 +6,16 @@ import {
 const FILE_UPLOAD_CHUNK_SIZE = 64 * 1024;
 
 type SendFrameFn = (channelId: number, payload: Uint8Array) => void;
+type WaitForDrainFn = () => Promise<void>;
 
 export class FileUploadRuntime {
   private nextTransferId = 1;
   private readonly sendFrame: SendFrameFn;
+  private readonly waitForDrain: WaitForDrainFn | undefined;
 
-  constructor(sendFrame: SendFrameFn) {
+  constructor(sendFrame: SendFrameFn, waitForDrain?: WaitForDrainFn) {
     this.sendFrame = sendFrame;
+    this.waitForDrain = waitForDrain;
   }
 
   async uploadFiles(filesInput: FileList | Iterable<File>): Promise<void> {
@@ -37,6 +40,9 @@ export class FileUploadRuntime {
     let offset = 0;
     let seq = 0;
     while (offset < file.size) {
+      // Input shares this stream. Without this, a whole file is queued at once and every
+      // key and click waits behind it while pointer motion is withheld.
+      await this.waitForDrain?.();
       const chunk = new Uint8Array(
         await file.slice(offset, offset + FILE_UPLOAD_CHUNK_SIZE).arrayBuffer(),
       );

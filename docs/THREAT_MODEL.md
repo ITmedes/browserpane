@@ -159,7 +159,7 @@ commands intentionally select behavior rather than implementation line numbers.
 | Broker replay/idempotency | A reused request id with changed body/key or principal is denied while exact retries are stable | `exact_retry_is_cached_and_conflicting_reuse_is_denied`; ledger conflict/capacity tests | `cargo test -p bpane-runtime-broker exact_retry_is_cached_and_conflicting_reuse_is_denied` |
 | Callback delivery | Unsafe URL forms, non-public/mixed DNS answers, redirects, implicit proxies, and unapproved local targets are denied | `workflow_event_delivery::destination_policy::tests` and delivery client tests | `cargo test -p bpane-gateway workflow_event_delivery` |
 | Workflow Endpoint machine access | Missing/interactive, unregistered, disabled, cross-project, insufficient-scope, wrong-operation, and foreign-caller tokens are denied before runtime side effects; changed idempotency payload conflicts | `api::tests::workflow_endpoints`; in-memory/Postgres shared store contract; fake-BPM Compose smoke | `cargo test -p bpane-gateway workflow_endpoints` plus `npm run smoke:workflow-endpoint-compose -- --headless` |
-| Browser-context archives | Oversized archives, expansion/entry/path limits, traversal, links, devices, and FIFOs are rejected | `api::browser_context_archive::tests`; authenticated import capacity test | `cargo test -p bpane-gateway browser_context_archive` |
+| Browser-context archives | Oversized archives, invalid outer-entry name encodings, expansion/entry/path limits, traversal, links, devices, and FIFOs are rejected | `api::browser_context_archive::tests`; authenticated import capacity test | `cargo test -p bpane-gateway browser_context_archive` |
 | Recording finalization | Outside, mismatched, missing, directory, symlink, parent-symlink, and non-regular staging sources are rejected | `recording::artifact_store::tests`; worker/session/recording binding API tests | `cargo test -p bpane-gateway recording::artifact_store` |
 | Runtime policy | Mutable images, arbitrary environment, escaping mounts/socket paths, unsafe endpoints/networks, host privileges, weakened broker confinement, and direct gateway Docker access are rejected | runtime-broker browser/worker/storage tests and structured negative Compose fixtures | `cargo test -p bpane-runtime-broker` plus `node --test scripts/validate-runtime-broker-*.test.mjs` |
 
@@ -229,3 +229,20 @@ The executable baseline is `node scripts/check-production-security-baseline.mjs`
 Review this model whenever a public boundary, credential type, runtime adapter,
 storage adapter, callback type, deployment profile, or sensitive data class is
 added or materially changed.
+
+## Browser transport import boundary
+
+The [Hermes browser import](HERMES_BROWSER_IMPORT_PLAN.md) preserves owner
+and restricted-viewer authorization. Admission now bounds concurrent handshakes
+and deadlines; delivery queues and tile-group expansion have explicit size
+bounds. Group fallback applies the same per-frame capability checks. Disconnect
+cleanup releases only the inputs tracked for that connection.
+
+`GET /viewer-presence` exposes aggregate counts only to loopback peers and
+refuses requests without peer metadata. Do not route it through a public
+colocated proxy, which would mask remote callers as loopback. `--api-bind` can
+isolate the HTTP listener without moving WebTransport; its default is unchanged.
+Optional hidden-viewer picture pause does not suspend browser processes or
+workflows. No new credential, persistence, browsing-content log, or retention
+contract is introduced. GPU-tail/external-X11 deployment is unsupported here
+until the separate native worker and launch/security policy are qualified.

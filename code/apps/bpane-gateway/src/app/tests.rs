@@ -355,6 +355,57 @@ fn protocol_rollout_defaults_and_handshake_bounds_are_explicit() {
 }
 
 #[test]
+fn quic_link_defaults_to_the_library_and_bounds_the_initial_window() {
+    use crate::transport::{CongestionController, QuicLinkSettings};
+
+    let config = test_config();
+    assert_eq!(
+        super::quic_link_settings(&config).unwrap(),
+        QuicLinkSettings::default()
+    );
+    let config = Config::parse_from([
+        "bpane-gateway",
+        "--quic-congestion",
+        "bbr",
+        "--quic-initial-window",
+        "65536",
+    ]);
+    assert_eq!(
+        super::quic_link_settings(&config).unwrap(),
+        QuicLinkSettings {
+            congestion: CongestionController::Bbr,
+            initial_window: Some(65_536),
+            urgent_stream: false,
+        }
+    );
+    for (value, urgent_stream) in [("1", true), ("true", true), ("0", false), ("off", false)] {
+        let config = Config::parse_from(["bpane-gateway", "--quic-urgent-stream", value]);
+        assert_eq!(
+            super::quic_link_settings(&config).unwrap().urgent_stream,
+            urgent_stream,
+            "{value}"
+        );
+    }
+    assert!(Config::try_parse_from(["bpane-gateway", "--quic-urgent-stream", "maybe"]).is_err());
+    let config = Config::parse_from(["bpane-gateway", "--quic-initial-window", "1"]);
+    assert!(super::quic_link_settings(&config)
+        .unwrap_err()
+        .to_string()
+        .contains("--quic-initial-window"));
+    assert!(Config::try_parse_from(["bpane-gateway", "--quic-congestion", "vegas"]).is_err());
+}
+
+#[test]
+fn hidden_viewer_pause_is_off_unless_set() {
+    assert!(!test_config().gateway.pause_hidden_viewers);
+    for (value, enabled) in [("1", true), ("true", true), ("0", false), ("off", false)] {
+        let config = Config::parse_from(["bpane-gateway", "--pause-hidden-viewers", value]);
+        assert_eq!(config.gateway.pause_hidden_viewers, enabled, "{value}");
+    }
+    assert!(Config::try_parse_from(["bpane-gateway", "--pause-hidden-viewers", "maybe"]).is_err());
+}
+
+#[test]
 fn browser_context_import_limits_are_validated_and_materialized() {
     let mut config = test_config();
     let service = super::build_browser_context_import_service(&config).unwrap();

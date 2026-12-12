@@ -34,6 +34,7 @@ pub struct CdpScrollResult {
 /// Result of the two-pass video classification.
 #[derive(Debug)]
 pub struct ClassifyResult {
+    pub work: super::classification_hashes::ClassificationWork,
     pub latched_video_tiles: Vec<tiles::TileCoord>,
     pub cdp_motion_tiles: u32,
 }

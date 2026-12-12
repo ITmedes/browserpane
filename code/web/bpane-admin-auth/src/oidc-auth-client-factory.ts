@@ -13,7 +13,7 @@ export type OidcAuthClientOptions = {
 
 export class OidcAuthClientFactory {
   static create(options: OidcAuthClientOptions): OidcAuthClient {
-    const fetchImpl = options.fetchImpl ?? fetch;
+    const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     const nowMs = options.nowMs ?? Date.now;
     const endpoints = new OidcEndpointClient(options.config, fetchImpl, nowMs);
     const loginTransaction = new OidcLoginTransaction(options.tokenStore, nowMs);

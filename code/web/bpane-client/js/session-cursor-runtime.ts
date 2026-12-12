@@ -11,7 +11,12 @@ export interface SessionCursorRuntimeInput {
   cursorEl: HTMLCanvasElement | null;
   cursorCtx: CanvasRenderingContext2D | null;
   createImageData?: (data: Uint8ClampedArray, width: number, height: number) => ImageData;
+  now?: () => number;
 }
+
+// The host reports every pointer position, including the echo of this viewer's own
+// motion one round trip later. While the local pointer is moving it is authoritative.
+const LOCAL_POINTER_PRIORITY_MS = 250;
 
 export class SessionCursorRuntime {
   private readonly canvas: HTMLCanvasElement;
@@ -22,6 +27,10 @@ export class SessionCursorRuntime {
   private cursorHotspot: { x: number; y: number } = { x: 0, y: 0 };
   private cursorPosition: { x: number; y: number } | null = null;
   private cursorBitmap: HTMLCanvasElement | null = null;
+  private readonly now: () => number;
+  private localMoveAt = Number.NEGATIVE_INFINITY;
+  private deferredRemote: { x: number; y: number } | null = null;
+  private deferredTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(input: SessionCursorRuntimeInput) {
     this.canvas = input.canvas;
@@ -29,6 +38,7 @@ export class SessionCursorRuntime {
     this.cursorCtx = input.cursorCtx;
     this.createImageData = input.createImageData
       ?? ((data, width, height) => new ImageData(Uint8ClampedArray.from(data), width, height));
+    this.now = input.now ?? (() => performance.now());
   }
 
   handlePayload(payload: Uint8Array): boolean {
@@ -40,6 +50,13 @@ export class SessionCursorRuntime {
     if (tag === 0x01 && payload.length >= 5) {
       const x = view.getUint16(1, true);
       const y = view.getUint16(3, true);
+      if (this.now() - this.localMoveAt < LOCAL_POINTER_PRIORITY_MS) {
+        // Drawing a late echo would pull the pointer back along its own path. Keep the
+        // newest report: if it is someone else's move it is shown once local motion rests.
+        this.deferredRemote = { x, y };
+        this.scheduleDeferredRemote();
+        return false;
+      }
       this.drawMove(x, y);
       return true;
     }
@@ -68,6 +85,28 @@ export class SessionCursorRuntime {
     this.drawCursor(null, x, y);
   }
 
+  /** A pointer position produced by this viewer's own input. */
+  drawLocalMove(x: number, y: number): void {
+    this.localMoveAt = this.now();
+    this.drawCursor(null, x, y);
+  }
+
+  private scheduleDeferredRemote(): void {
+    if (this.deferredTimer !== undefined) return;
+    const wait = Math.max(0, this.localMoveAt + LOCAL_POINTER_PRIORITY_MS - this.now());
+    this.deferredTimer = setTimeout(() => {
+      this.deferredTimer = undefined;
+      const remote = this.deferredRemote;
+      if (!remote) return;
+      if (this.now() - this.localMoveAt < LOCAL_POINTER_PRIORITY_MS) {
+        this.scheduleDeferredRemote(); // The local pointer moved again meanwhile.
+        return;
+      }
+      this.deferredRemote = null;
+      this.drawMove(remote.x, remote.y);
+    }, wait);
+  }
+
   drawShape(input: CursorShapeInput): void {
     this.cursorHotspot = {
       x: input.hotspotX,
@@ -84,6 +123,10 @@ export class SessionCursorRuntime {
     this.cursorHotspot = { x: 0, y: 0 };
     this.cursorPosition = null;
     this.cursorBitmap = null;
+    this.localMoveAt = Number.NEGATIVE_INFINITY;
+    this.deferredRemote = null;
+    if (this.deferredTimer !== undefined) clearTimeout(this.deferredTimer);
+    this.deferredTimer = undefined;
     if (this.cursorEl && this.cursorCtx) {
       this.cursorCtx.clearRect(0, 0, this.cursorEl.width, this.cursorEl.height);
     }

@@ -1,5 +1,7 @@
 import type { TileInfo } from './nal.js';
 import type { CacheMissEvent } from './render/tile-draw-runtime.js';
+import { SessionCanvasFactory } from './render/session-canvas-factory.js';
+import type { SessionResizeAlignmentPreference, SessionCaptureSize } from './bpane-types.js';
 import { SessionCursorRuntime } from './session-cursor-runtime.js';
 import { SessionRecordingSurfaceRuntime } from './session-recording-surface-runtime.js';
 import { SessionResizeRuntime, type SessionResizeSource } from './session-resize-runtime.js';
@@ -16,6 +18,8 @@ interface SessionSurfaceTileCompositor {
   setContext(ctx: CanvasRenderingContext2D): void;
   setWebGLRenderer(renderer: WebGLTileRenderer | null): void;
   setCacheMissHandler(handler: ((event: CacheMissEvent) => void) | null): void;
+  setRenderErrorHandler?(handler: ((error: unknown) => void) | null): void;
+  setVideoRegionChangeHandler?(handler: (() => void) | null): void;
   getGridConfig(): { tileSize: number; cols: number; rows: number; screenW: number; screenH: number } | null;
   getVideoRegion(): { x: number; y: number; w: number; h: number } | null;
 }
@@ -24,12 +28,17 @@ export interface SessionSurfaceRuntimeInput {
   container: HTMLElement;
   tileCompositor: SessionSurfaceTileCompositor;
   hiDpi: boolean;
+  captureScale?: number;
+  captureSize?: SessionCaptureSize;
   renderBackend?: SessionSurfaceRenderBackendPreference;
   resizeSource?: SessionResizeSource;
+  resizeAlignment?: SessionResizeAlignmentPreference;
   onTileCacheMiss: (event: CacheMissEvent) => void;
+  onRenderError?: (error: unknown) => void;
   sendResizeRequest: (width: number, height: number) => void;
   setRemoteSize: (width: number, height: number) => void;
   onResolutionChange?: (width: number, height: number) => void;
+  onDisplayStateChange?: () => void;
   createResizeObserver?: (callback: ResizeObserverCallback) => Pick<ResizeObserver, 'observe' | 'disconnect'>;
   createWebGLRenderer?: (canvas: HTMLCanvasElement) => WebGLRendererCreationResult;
 }
@@ -47,6 +56,12 @@ export class SessionSurfaceRuntime {
   private readonly previousContainerPosition: string;
   private readonly managesContainerPosition: boolean;
   private glRenderer: WebGLTileRenderer | null = null;
+  private readonly onRenderError: ((error: unknown) => void) | undefined;
+  private readonly onContextLost = (): void => {
+    // Retained tiles and scroll copies depend on framebuffer history. A new
+    // session creates a fresh context and requests the host's full snapshot.
+    this.onRenderError?.(new Error('WebGL rendering context lost'));
+  };
   private renderDiagnostics: WebGLRendererDiagnostics = {
     backend: 'canvas2d',
     renderer: null,
@@ -58,11 +73,20 @@ export class SessionSurfaceRuntime {
   constructor(input: SessionSurfaceRuntimeInput) {
     this.container = input.container;
     this.tileCompositor = input.tileCompositor;
+    this.onRenderError = input.onRenderError;
     this.previousContainerPosition = this.container.style.position;
     const computedContainerPosition = window.getComputedStyle(this.container).position;
     this.managesContainerPosition = computedContainerPosition === '' || computedContainerPosition === 'static';
 
-    this.canvas = document.createElement('canvas');
+    const drawable = SessionCanvasFactory.create({
+      document: this.container.ownerDocument,
+      renderBackend: input.renderBackend ?? 'auto',
+      createWebGLRenderer: input.createWebGLRenderer ?? WebGLTileRenderer.tryCreate,
+    });
+    this.canvas = drawable.canvas;
+    this.glRenderer = drawable.renderer;
+    this.renderDiagnostics = drawable.diagnostics;
+    this.ctx = drawable.ctx;
     this.canvas.style.width = '100%';
     this.canvas.style.height = '100%';
     this.canvas.style.display = 'block';
@@ -95,33 +119,15 @@ export class SessionSurfaceRuntime {
       cursorCanvas: this.cursorEl,
     });
 
-    if ((input.renderBackend ?? 'auto') !== 'canvas2d') {
-      const webgl = (input.createWebGLRenderer ?? WebGLTileRenderer.tryCreate)(this.canvas);
-      this.glRenderer = webgl.renderer;
-      this.renderDiagnostics = webgl.diagnostics;
-    } else {
-      this.renderDiagnostics = {
-        backend: 'canvas2d',
-        renderer: null,
-        vendor: null,
-        software: false,
-        reason: 'forced-canvas2d',
-      };
-    }
-
-    let ctx: CanvasRenderingContext2D | null = null;
+    const ctx = this.ctx;
     if (this.glRenderer) {
+      this.canvas.addEventListener('webglcontextlost', this.onContextLost);
       this.tileCompositor.setWebGLRenderer(this.glRenderer);
     } else {
-      ctx = this.canvas.getContext('2d', {
-        alpha: false,
-        desynchronized: true,
-      });
       if (ctx) {
         this.tileCompositor.setContext(ctx);
       }
     }
-    this.ctx = ctx;
 
     this.tileCompositor.setCacheMissHandler(input.onTileCacheMiss);
 
@@ -132,13 +138,16 @@ export class SessionSurfaceRuntime {
       getGridConfig: () => this.tileCompositor.getGridConfig(),
       getVideoRegion: () => this.tileCompositor.getVideoRegion(),
     });
+    this.tileCompositor.setVideoRegionChangeHandler?.(() => {
+      this.videoDisplayRuntime.clearVideoOverlay();
+    });
 
     const resizeObserverFactory = input.createResizeObserver
       ?? ((callback: ResizeObserverCallback) => new ResizeObserver(callback));
     const resizeObserver = resizeObserverFactory((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
-        this.resizeRuntime.handleResize(Math.floor(width), Math.floor(height));
+        this.resizeRuntime.handleResize(width, height);
       }
     });
 
@@ -147,7 +156,10 @@ export class SessionSurfaceRuntime {
       canvas: this.canvas,
       cursorEl: this.cursorEl,
       hiDpi: input.hiDpi,
+      captureScale: input.captureScale,
+      captureSize: input.captureSize,
       resizeSource: input.resizeSource,
+      resizeAlignment: input.resizeAlignment,
       resizeObserver,
       resizeRenderer: (width, height) => {
         if (this.glRenderer) {
@@ -160,6 +172,7 @@ export class SessionSurfaceRuntime {
       sendResizeRequest: input.sendResizeRequest,
       setRemoteSize: input.setRemoteSize,
       onResolutionChange: input.onResolutionChange,
+      onDisplayStateChange: input.onDisplayStateChange,
     });
 
     this.resizeRuntime.initializeCanvasSize();
@@ -182,6 +195,10 @@ export class SessionSurfaceRuntime {
     this.recordingSurfaceRuntime.stop();
   }
 
+  getVideoPresentationStats(): import('./render/video-presentation-stats.js').VideoPresentationStats {
+    return this.videoDisplayRuntime.getPresentationStats();
+  }
+
   getRenderDiagnostics(): WebGLRendererDiagnostics {
     return { ...this.renderDiagnostics };
   }
@@ -193,6 +210,10 @@ export class SessionSurfaceRuntime {
   isResolutionLocked(): boolean {
     return this.resizeRuntime.isResolutionLocked();
   }
+
+  getCaptureScale(): number { return this.resizeRuntime.getCaptureScale(); }
+  setCaptureScale(scale: number | undefined): void { this.resizeRuntime.setCaptureScale(scale); }
+  setCaptureSize(size: SessionCaptureSize | undefined): void { this.resizeRuntime.setCaptureSize(size); }
 
   applyClientAccessState(flags: number, width: number, height: number): void {
     this.resizeRuntime.applyClientAccessState(flags, width, height);
@@ -213,7 +234,7 @@ export class SessionSurfaceRuntime {
   }
 
   drawCursorMove(x: number, y: number): void {
-    this.cursorRuntime.drawMove(x, y);
+    this.cursorRuntime.drawLocalMove(x, y);
   }
 
   markDisplayDirty(): void {
@@ -230,6 +251,9 @@ export class SessionSurfaceRuntime {
     this.videoDisplayRuntime.destroy();
     this.cursorRuntime.reset();
     this.tileCompositor.setCacheMissHandler(null);
+    this.tileCompositor.setRenderErrorHandler?.(null);
+    this.tileCompositor.setVideoRegionChangeHandler?.(null);
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.tileCompositor.setWebGLRenderer(null);
 
     if (this.glRenderer) {

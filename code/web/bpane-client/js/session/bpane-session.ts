@@ -1,6 +1,7 @@
 import {
   CH_VIDEO,
   CH_CONTROL,
+  CTRL_VIEWER_VISIBILITY,
 } from '../protocol.js';
 import { AudioController } from '../audio-controller.js';
 import { CameraController } from '../camera-controller.js';
@@ -8,7 +9,7 @@ import { FileTransferController } from '../file-transfer.js';
 import { fnvHash } from '../hash.js';
 import { InputController } from '../input-controller.js';
 import { NalReassembler } from '../nal.js';
-import type { BpaneOptions, SessionCapabilities, SessionRecordingOptions } from '../bpane-types.js';
+import type { BpaneOptions, SessionCapabilities, SessionRecordingOptions, SessionCaptureSize, SessionDisplayState } from '../bpane-types.js';
 import { SessionRecordingRuntime } from '../session-recording-runtime.js';
 import { SessionCapabilityRuntime } from '../session-capability-runtime.js';
 import { SessionControlRuntime } from '../session-control-runtime.js';
@@ -66,10 +67,19 @@ export class BpaneSession {
   private stats = new SessionStats();
   private resizeRetryTimers: number[] = [];
   private destroyed = false;
+  /** `announceVisibility`, where there is a document to watch. */
+  private readonly announceVisibility: boolean;
+  /** What the gateway was last told: in the connect URL, then by message. */
+  private announcedHidden = false;
+  private readonly onVisibilityChange = (): void => {
+    this.syncVisibility();
+  };
 
   private constructor(options: BpaneOptions) {
     this.options = options;
     this.container = options.container;
+    this.announceVisibility = options.announceVisibility !== false
+      && typeof document !== 'undefined';
     this.tileCompositor.setScrollCopyEnabled(options.scrollCopy !== false);
     const runtimes = new SessionRuntimeFactory().create({
       container: this.container,
@@ -79,9 +89,12 @@ export class BpaneSession {
         audioEnabled: options.audio ?? true,
         fileTransferEnabled: options.fileTransfer !== false,
         hiDpi: options.hiDpi ?? false,
+        captureScale: options.captureScale,
+        captureSize: options.captureSize,
         pingIntervalMs: PING_INTERVAL_MS,
         renderBackend: options.renderBackend,
         resizeSource: options.resizeSource,
+        resizeAlignment: options.resizeAlignment,
         onCapabilitiesChange: (capabilities) => {
           this.options.onCapabilitiesChange?.(capabilities);
         },
@@ -96,7 +109,9 @@ export class BpaneSession {
         },
         onResolutionChange: (width, height) => {
           this.options.onResolutionChange?.(width, height);
+          this.notifyDisplayState();
         },
+        onDisplayStateChange: () => this.notifyDisplayState(),
         setSessionFlags: (flags) => {
           this.sessionFlags = flags;
         },
@@ -178,9 +193,14 @@ export class BpaneSession {
     SessionConnectOptionsValidator.validate(options);
     const session = new BpaneSession(options);
     try {
+      session.notifyDisplayState();
       session.microphoneEncoderSupported = await AudioController.isMicrophoneSupported();
       session.cameraEncoderSupported = await CameraController.isSupported();
+      session.announcedHidden = session.isPageHidden();
       await session.setupTransport();
+      if (session.announceVisibility) {
+        document.addEventListener('visibilitychange', session.onVisibilityChange);
+      }
       session.input = new InputController({
         canvas: session.surfaceRuntime.getCanvas(),
         sendFrame: (channelId, payload) => session.sendFrame(channelId, payload),
@@ -269,6 +289,35 @@ export class BpaneSession {
     return this.surfaceRuntime.getRenderDiagnostics();
   }
 
+  /** Change capture density without reconnecting; undefined restores legacy hiDpi behavior. */
+  getVideoPresentationStats(): import('../render/video-presentation-stats.js').VideoPresentationStats {
+    return this.surfaceRuntime.getVideoPresentationStats();
+  }
+
+  /** Video NAL units reassembled or abandoned, and why encoded video was dropped. */
+  getVideoDropStats(): {
+    reassembly: import('../nal.js').NalReassemblyStats;
+    drops: import('../session-video-decoder-runtime.js').VideoDropReasons;
+  } {
+    return { reassembly: this.nalReassembler.getStats(), drops: this.videoDecoderRuntime.getDropReasons() };
+  }
+
+  setCaptureScale(scale: number | undefined): void { this.surfaceRuntime.setCaptureScale(scale); }
+
+  /** Keep a fixed physical capture while fitting/centering its CSS container locally. */
+  setCaptureSize(size: SessionCaptureSize | undefined): void { this.surfaceRuntime.setCaptureSize(size); }
+
+  getDisplayState(): SessionDisplayState {
+    const canvas = this.surfaceRuntime.getCanvas();
+    return { captureScale: this.surfaceRuntime.getCaptureScale(),
+      resolutionLocked: this.surfaceRuntime.isResolutionLocked(),
+      width: this.remoteWidth || canvas.width, height: this.remoteHeight || canvas.height };
+  }
+
+  private notifyDisplayState(): void {
+    if (!this.destroyed && this.surfaceRuntime) this.options.onDisplayStateChange?.(this.getDisplayState());
+  }
+
   isRecording(): boolean {
     return this.recordingRuntime.isRecording();
   }
@@ -294,6 +343,9 @@ export class BpaneSession {
     }
     this.destroyed = true;
     this.connected = false;
+    if (this.announceVisibility) {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.clearInitialResizeRetries();
     this.recordingRuntime.destroy();
     if (this.input) {
@@ -345,7 +397,35 @@ export class BpaneSession {
       accessToken: this.options.accessToken ?? this.options.token,
       clientRole: this.options.clientRole,
       certHashUrl: this.options.certHashUrl,
+      hidden: this.announcedHidden,
     });
+  }
+
+  private isPageHidden(): boolean {
+    return this.announceVisibility && document.visibilityState === 'hidden';
+  }
+
+  /**
+   * Tells the gateway when the page was hidden or shown again since it was
+   * last told. A hidden page needs no picture; the gateway may pause it and
+   * refreshes it when the page is shown. Sent from the event itself, never
+   * from a timer, which a hidden page may run once a minute at most.
+   */
+  private syncVisibility(): void {
+    if (!this.announceVisibility || this.destroyed || !this.sendRuntime.hasWriter()) {
+      return;
+    }
+    const hidden = this.isPageHidden();
+    if (hidden === this.announcedHidden) {
+      return;
+    }
+    this.announcedHidden = hidden;
+    // A gateway decides from a viewer's first frame whether it speaks the
+    // pre-negotiation protocol, and an older one does not know this message.
+    if (this.stats.txFrames === 0) {
+      this.sendPing();
+    }
+    this.sendFrame(CH_CONTROL, new Uint8Array([CTRL_VIEWER_VISIBILITY, hidden ? 1 : 0]));
   }
 
   private async handleStream(stream: WebTransportBidirectionalStream): Promise<void> {
@@ -353,9 +433,15 @@ export class BpaneSession {
       this.sendRuntime.attachWriter(stream.writable.getWriter(), () => {
         this.sendCurrentResizeRequest();
         this.scheduleInitialResizeRetries();
+        // A change between the connect URL and the stream.
+        this.syncVisibility();
       });
     }
-    await this.streamReaderRuntime.readStream(stream);
+    // Every tile and control frame comes on this stream: a viewer that can no
+    // longer read it reconnects rather than stay connected without a picture.
+    if (await this.streamReaderRuntime.readStream(stream) === 'failed') {
+      this.teardown('stream read failed', { closeTransport: true, notify: true });
+    }
   }
 
   private scheduleInitialResizeRetries(): void {
@@ -390,7 +476,7 @@ export class BpaneSession {
   private handleVideoFrame(payload: Uint8Array): void {
     const result = this.nalReassembler.push(payload);
     if (!result) return;
-    this.videoDecoderRuntime.decodeNal(result.data, result.tileInfo);
+    this.videoDecoderRuntime.decodeNal(result.data, result.tileInfo, result.ptsUs, result.nalId);
   }
 
   private handleCursorUpdate(payload: Uint8Array): void {

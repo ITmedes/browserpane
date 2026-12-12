@@ -23,6 +23,8 @@ export interface TileInfo {
 }
 
 export interface ReassembledNal {
+  /** Host sequence number: consecutive per emitted NAL, so a gap is a lost NAL. */
+  nalId: number;
   data: Uint8Array;
   isKeyframe: boolean;
   ptsUs: number;
@@ -36,6 +38,16 @@ interface PendingEntry {
   ptsUs: number;
   tileInfo: TileInfo | null;
 }
+
+/** What the reassembler did with video datagrams since the session started. */
+export type NalReassemblyStats = {
+  /** NAL units delivered whole. */
+  completed: number;
+  /** NAL units abandoned with fragments missing. */
+  incomplete: number;
+  /** Datagrams of a NAL unit already delivered, e.g. once by datagram and once reliably. */
+  duplicates: number;
+};
 
 const MAX_PENDING = 32;
 const MIN_HEADER = 21;
@@ -51,6 +63,11 @@ export class NalReassembler {
   private completed = new Set<number>();
   private completedRing: number[] = new Array(DEDUP_WINDOW).fill(-1);
   private completedIdx = 0;
+  private readonly stats: NalReassemblyStats = { completed: 0, incomplete: 0, duplicates: 0 };
+
+  getStats(): NalReassemblyStats {
+    return { ...this.stats };
+  }
 
   private markCompleted(nalId: number): void {
     this.completed.add(nalId);
@@ -81,7 +98,10 @@ export class NalReassembler {
     const data = payload.subarray(21, dataEnd);
 
     // Deduplicate: skip NALs already delivered (from datagram or reliable)
-    if (this.completed.has(nalId)) return null;
+    if (this.completed.has(nalId)) {
+      this.stats.duplicates += 1;
+      return null;
+    }
 
     // Parse optional tile info
     const tileInfo = parseTileInfo(payload, dataEnd);
@@ -89,7 +109,8 @@ export class NalReassembler {
     // Single-fragment NAL — no reassembly needed
     if (fragTotal === 1) {
       this.markCompleted(nalId);
-      return { data, isKeyframe, ptsUs, tileInfo };
+      this.stats.completed += 1;
+      return { nalId, data, isKeyframe, ptsUs, tileInfo };
     }
 
     if (!this.pending.has(nalId)) {
@@ -109,17 +130,24 @@ export class NalReassembler {
       let offset = 0;
       for (let i = 0; i < entry.total; i++) {
         const part = entry.frags.get(i);
-        if (!part) return null; // gap — discard
+        if (!part) { // gap — discard
+          this.stats.incomplete += 1;
+          return null;
+        }
         assembled.set(part, offset);
         offset += part.length;
       }
-      return { data: assembled, isKeyframe: entry.isKeyframe, ptsUs: entry.ptsUs, tileInfo: entry.tileInfo };
+      this.stats.completed += 1;
+      return { nalId, data: assembled, isKeyframe: entry.isKeyframe, ptsUs: entry.ptsUs, tileInfo: entry.tileInfo };
     }
 
     // Evict oldest if too many pending
     if (this.pending.size > MAX_PENDING) {
       const oldest = this.pending.keys().next().value;
-      if (oldest !== undefined) this.pending.delete(oldest);
+      if (oldest !== undefined) {
+        this.pending.delete(oldest);
+        this.stats.incomplete += 1;
+      }
     }
 
     return null;

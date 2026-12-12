@@ -101,10 +101,11 @@ describe('ZstdTileRenderer', () => {
     });
   });
 
-  it('caches but does not draw when shouldDraw rejects a stale completion', () => {
+  it('does not decode or cache stale work from a retired grid epoch', () => {
     const cache = new TileCache();
     const ctx = createCanvasContext();
-    const renderer = new ZstdTileRenderer();
+    const decode = vi.fn();
+    const renderer = new ZstdTileRenderer(decode);
 
     const result = renderer.draw({
       cache,
@@ -116,13 +117,40 @@ describe('ZstdTileRenderer', () => {
       shouldDraw: () => false,
     });
 
-    expect(result).toEqual({
-      kind: 'cached',
-      redundant: false,
-      encodedBytes: createCompressedRgbaPixel().byteLength,
-    });
-    expect(cache.get(4n)).toBeInstanceOf(ImageData);
+    expect(result).toEqual({ kind: 'skipped', reason: 'stale' });
+    expect(decode).not.toHaveBeenCalled();
+    expect(cache.has(4n)).toBe(false);
     expect(ctx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the epoch after decode before touching the cache or canvas', () => {
+    let current = true;
+    const decode = vi.fn(() => { current = false; return new Uint8Array([1, 2, 3, 255]); });
+    const cache = new TileCache();
+    const ctx = createCanvasContext();
+    const result = new ZstdTileRenderer(decode).draw({
+      cache, hash: 91n, data: createCompressedRgbaPixel(),
+      rect: { x: 0, y: 0, w: 1, h: 1 }, ctx, glRenderer: null,
+      shouldDraw: () => current,
+    });
+    expect(result).toEqual({ kind: 'skipped', reason: 'stale' });
+    expect(cache.size).toBe(0);
+    expect(ctx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it.each(['exception', 'wrong-size'] as const)('does not report a retired epoch %s as a new-grid cache miss', (failure) => {
+    let current = true;
+    const decode = () => {
+      current = false;
+      if (failure === 'exception') throw new Error('old decode failed');
+      return new Uint8Array();
+    };
+    const result = new ZstdTileRenderer(decode).draw({
+      cache: new TileCache(), hash: 91n, data: createCompressedRgbaPixel(),
+      rect: { x: 0, y: 0, w: 1, h: 1 }, ctx: createCanvasContext(), glRenderer: null,
+      shouldDraw: () => current,
+    });
+    expect(result).toEqual({ kind: 'skipped', reason: 'stale' });
   });
 
   it('does not cache tiles with a zero hash', () => {
@@ -161,6 +189,15 @@ describe('ZstdTileRenderer', () => {
     });
 
     expect(result).toEqual({ kind: 'miss', reason: 'decode-failed' });
+  });
+
+  it('keeps zero-hash repair tiles out of the GPU cache too', () => {
+    const glRenderer = createWebGLRenderer();
+    new ZstdTileRenderer().draw({
+      cache: new TileCache(), hash: 0n, data: createCompressedRgbaPixel(),
+      rect: { x: 0, y: 0, w: 1, h: 1 }, ctx: null, glRenderer: glRenderer as any,
+    });
+    expect(glRenderer.drawTileImageData).toHaveBeenCalledWith(0, 0, 1, 1, expect.any(ImageData), false);
   });
 
   it('reports a size mismatch when decompressed bytes do not match the target rect', () => {
@@ -218,5 +255,33 @@ describe('ZstdTileRenderer', () => {
     const imageData = cache.get(9n) as ImageData;
     expect(imageData.data.buffer).toBe(decompressed.buffer);
     expect(imageData.data.byteOffset).toBe(decompressed.byteOffset);
+  });
+
+  it('skips decompression for dimension-matched nonzero hashes but not repair tiles', () => {
+    const decompress = vi.fn(() => new Uint8Array([1, 2, 3, 255]));
+    const renderer = new ZstdTileRenderer(decompress);
+    const cache = new TileCache();
+    const ctx = createCanvasContext();
+    const args = { cache, hash: 25n, data: createCompressedRgbaPixel(), rect: { x: 0, y: 0, w: 1, h: 1 }, ctx, glRenderer: null };
+    renderer.draw(args);
+    const original = cache.get(25n);
+    renderer.draw(args);
+    expect(decompress).toHaveBeenCalledTimes(1);
+    expect(cache.get(25n)).toBe(original);
+    expect(ctx.putImageData).toHaveBeenLastCalledWith(original, 0, 0);
+    renderer.draw({ ...args, hash: 0n });
+    renderer.draw({ ...args, hash: 0n });
+    expect(decompress).toHaveBeenCalledTimes(3);
+  });
+
+  it('decodes again when the cached content ID has a different shape', () => {
+    const decompress = vi.fn(() => new Uint8Array(8));
+    const cache = new TileCache();
+    const renderer = new ZstdTileRenderer(decompress);
+    const args = { cache, hash: 26n, data: createCompressedRgbaPixel(), rect: { x: 0, y: 0, w: 2, h: 1 }, ctx: createCanvasContext(), glRenderer: null };
+    renderer.draw(args);
+    renderer.draw({ ...args, rect: { x: 0, y: 0, w: 1, h: 2 } });
+    expect(decompress).toHaveBeenCalledTimes(2);
+    expect(cache.get(26n)?.height).toBe(2);
   });
 });

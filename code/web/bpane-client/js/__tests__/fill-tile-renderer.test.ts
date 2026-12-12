@@ -91,6 +91,32 @@ describe('FillTileRenderer', () => {
     })).toEqual({ kind: 'skipped', reason: 'offscreen' });
   });
 
+  it('restores fillStyle after same-context canvas resize/state reset', () => {
+    const ctx = createCanvasContext();
+    const renderer = new FillTileRenderer();
+    const args = { rect: { x: 0, y: 0, w: 1, h: 1 }, rgba: 0xff332211, ctx, glRenderer: null };
+    renderer.draw(args);
+    ctx.fillStyle = '#000000';
+    renderer.draw(args);
+    expect(ctx.fillStyle).toBe('rgba(17,34,51,1)');
+    expect(ctx.fillStyleAssignments).toBe(3);
+  });
+
+  it('does not repeat assignments when a real context canonicalizes CSS colors', () => {
+    let style = '#000000';
+    let assignments = 0;
+    const ctx = {
+      get fillStyle() { return style; },
+      set fillStyle(_: string) { style = '#112233'; assignments++; },
+      fillRect: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+    const renderer = new FillTileRenderer();
+    const args = { rect: { x: 0, y: 0, w: 1, h: 1 }, rgba: 0xff332211, ctx, glRenderer: null };
+    renderer.draw(args);
+    renderer.draw(args);
+    expect(assignments).toBe(1);
+  });
+
   it('skips drawing when there is no active output', () => {
     const renderer = new FillTileRenderer();
 

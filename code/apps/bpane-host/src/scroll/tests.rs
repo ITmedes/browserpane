@@ -276,12 +276,24 @@ fn scroll_delta_quantization_checks_screen_pixels() {
 }
 
 #[test]
-fn scroll_copy_requires_whole_tile_moves() {
+fn scroll_copy_accepts_quantized_sub_tile_moves_with_valid_tile_geometry() {
     assert!(can_emit_scroll_copy(64, 64, 64));
     assert!(can_emit_scroll_copy(-128, 64, 64));
-    assert!(!can_emit_scroll_copy(32, 32, 64));
+    assert!(can_emit_scroll_copy(32, 32, 64));
+    assert!(can_emit_scroll_copy(-32, 32, 64));
+    assert!(can_emit_scroll_copy(96, 32, 64));
     assert!(!can_emit_scroll_copy(96, 64, 64));
     assert!(!can_emit_scroll_copy(0, 64, 64));
+    assert!(!can_emit_scroll_copy(32, 32, 0));
+    assert!(can_emit_scroll_copy(7, 0, 64));
+}
+
+#[test]
+fn thin_scroll_mode_never_discards_interior_residuals() {
+    assert!(super::policy::can_emit_exposed_strip_only(0));
+    for residuals in [1, 2, 100] {
+        assert!(!super::policy::can_emit_exposed_strip_only(residuals));
+    }
 }
 
 #[test]

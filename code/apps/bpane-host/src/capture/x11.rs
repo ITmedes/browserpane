@@ -1,4 +1,5 @@
 use super::{CaptureBackend, CapturedFrame};
+mod regional;
 
 #[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,15 +66,18 @@ impl ShmSegment {
             // Mark for auto-cleanup when all processes detach
             libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
 
-            let seg_id = conn.generate_id()?;
-            conn.shm_attach(seg_id, shm_id as u32, false)?.check()?;
-
-            Ok(Self {
-                seg_id,
+            // Own the attachment before fallible X11 work so failures cannot
+            // leak the mapping (IPC_RMID alone does not detach this process).
+            let mut segment = Self {
+                seg_id: 0,
                 shm_id,
                 ptr: ptr as *mut u8,
                 size,
-            })
+            };
+            segment.seg_id = conn.generate_id()?;
+            conn.shm_attach(segment.seg_id, shm_id as u32, false)?
+                .check()?;
+            Ok(segment)
         }
     }
 
@@ -424,17 +428,33 @@ impl X11CaptureBackend {
     /// the cached values.
     #[cfg(target_os = "linux")]
     pub fn refresh_screen_size(&mut self) -> (u32, u32) {
-        match self.conn.get_geometry(self.root) {
-            Ok(cookie) => match cookie.reply() {
-                Ok(geo) => {
-                    self.screen_w = geo.width as u32;
-                    self.screen_h = geo.height as u32;
-                    (self.screen_w, self.screen_h)
+        let geometry = self
+            .conn
+            .get_geometry(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok());
+        if let Some(geo) = geometry {
+            self.screen_w = geo.width as u32;
+            self.screen_h = geo.height as u32;
+            let required = self.screen_w as usize * self.screen_h as usize * 4;
+            if self
+                .shm
+                .as_ref()
+                .is_some_and(|segment| segment.size < required)
+            {
+                // External RANDR resizes do not run xrandr_resize(). Keep SHM
+                // usable after growth instead of permanently falling back to
+                // full-frame socket transfers. Retain larger buffers on shrink.
+                if let Some(segment) = self.shm.take() {
+                    if let Ok(cookie) = self.conn.shm_detach(segment.seg_id) {
+                        let _ = cookie.check();
+                    }
+                    drop(segment);
                 }
-                Err(_) => (self.screen_w, self.screen_h),
-            },
-            Err(_) => (self.screen_w, self.screen_h),
+                self.shm = Self::init_shm_static(&self.conn, self.screen_w, self.screen_h);
+            }
         }
+        (self.screen_w, self.screen_h)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -484,6 +504,18 @@ impl X11CaptureBackend {
         anyhow::bail!("X11 capture not available on this platform")
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn capture_region_raw_into(
+        &mut self,
+        _x: u16,
+        _y: u16,
+        _w: u16,
+        _h: u16,
+        _data: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("X11 capture not available on this platform")
+    }
+
     /// Capture a sub-region of the screen via SHM or GetImage.
     /// Returns BGRA pixel data (NOT swapped to RGBA — caller must handle).
     #[cfg(target_os = "linux")]
@@ -494,74 +526,23 @@ impl X11CaptureBackend {
         w: u16,
         h: u16,
     ) -> anyhow::Result<Vec<u8>> {
-        let data = if let Some(ref shm_seg) = self.shm {
-            // SHM requires segment large enough; if region fits, use it
-            let region_bytes = (w as usize) * (h as usize) * 4;
-            if region_bytes <= shm_seg.size {
-                let reply = self
-                    .conn
-                    .shm_get_image(
-                        self.root,
-                        x as i16,
-                        y as i16,
-                        w,
-                        h,
-                        !0,
-                        ImageFormat::Z_PIXMAP.into(),
-                        shm_seg.seg_id,
-                        0,
-                    )?
-                    .reply();
-                match reply {
-                    Ok(_) => shm_seg.as_slice()[..region_bytes].to_vec(),
-                    Err(e) => {
-                        tracing::warn!("SHM region capture failed, fallback: {e}");
-                        let reply = self
-                            .conn
-                            .get_image(
-                                ImageFormat::Z_PIXMAP,
-                                self.root,
-                                x as i16,
-                                y as i16,
-                                w,
-                                h,
-                                !0,
-                            )?
-                            .reply()?;
-                        reply.data
-                    }
-                }
-            } else {
-                let reply = self
-                    .conn
-                    .get_image(
-                        ImageFormat::Z_PIXMAP,
-                        self.root,
-                        x as i16,
-                        y as i16,
-                        w,
-                        h,
-                        !0,
-                    )?
-                    .reply()?;
-                reply.data
-            }
-        } else {
-            let reply = self
-                .conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    self.root,
-                    x as i16,
-                    y as i16,
-                    w,
-                    h,
-                    !0,
-                )?
-                .reply()?;
-            reply.data
-        };
+        let mut data = Vec::new();
+        self.capture_region_raw_into(x, y, w, h, &mut data)?;
         Ok(data)
+    }
+
+    /// Capture into caller-owned storage. The tile loop rotates two buffers:
+    /// one current image and one previous image for scroll/motion comparison.
+    #[cfg(target_os = "linux")]
+    pub fn capture_region_raw_into(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        data: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        self.capture_region_raw_into_timed((x, y, w, h), data, &mut Default::default())
     }
 }
 
@@ -581,7 +562,21 @@ impl CaptureBackend for X11CaptureBackend {
             let w = self.screen_w;
             let h = self.screen_h;
 
+            // Acknowledge before reading pixels. Repaints arriving during or
+            // after GetImage must remain queued for the next capture; draining
+            // them after capture can permanently lose the final repaint.
+            if let Some(damage_id) = self.damage_id {
+                self.conn
+                    .damage_subtract(damage_id, x11rb::NONE, x11rb::NONE)?
+                    .check()?;
+                // Do not drain events after this acknowledgement. NON_EMPTY
+                // emits only once until the next subtract: consuming a fresh
+                // post-ack event here and clearing dirty after GetImage would
+                // leave the server nonempty with no pending client wakeup.
+            }
+
             // Capture pixels via SHM or fallback to GetImage
+            self.damage_dirty = true; // retain retry on a failed read
             let data = if let Some(ref shm_seg) = self.shm {
                 let reply = self
                     .conn
@@ -633,19 +628,7 @@ impl CaptureBackend for X11CaptureBackend {
                     .reply()?;
                 reply.data
             };
-
-            // Acknowledge damage so we get notified of the next change.
-            // We must flush + drain events after subtract to consume any
-            // DamageNotify generated by the subtract itself, otherwise the
-            // next poll_damage_events() would immediately see it as dirty.
-            if let Some(damage_id) = self.damage_id {
-                let _ = self
-                    .conn
-                    .damage_subtract(damage_id, x11rb::NONE, x11rb::NONE);
-                let _ = self.conn.flush();
-                self.poll_damage_events();
-                self.damage_dirty = false;
-            }
+            self.damage_dirty = false;
 
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -715,6 +698,11 @@ pub struct DamageTracker {
     consecutive_small_damage: u32,
     /// Last time a small-damage frame was allowed through.
     last_small_damage_sent: Option<std::time::Instant>,
+    /// Lossless tiles must never suppress the last update of a small control.
+    preserve_all_damage: bool,
+    bounds_untrusted: bool,
+    damage_geometry: (u16, u16),
+    last_observation: super::damage_observation::DamageObservation,
 }
 
 /// A damage rectangle reported by XDamage.
@@ -729,6 +717,19 @@ pub struct DamageRect {
 
 #[cfg(target_os = "linux")]
 impl DamageTracker {
+    /// Tile cadence already coalesces damage. Unlike the optional video gate,
+    /// a lossless tile stream must not discard small or repetitive updates.
+    pub fn for_tile_capture(
+        display: &str,
+        input_activity_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> anyhow::Result<Option<Self>> {
+        let mut tracker = Self::with_options(display, None, Some(0), Some(input_activity_ms))?;
+        if let Some(tracker) = tracker.as_mut() {
+            tracker.preserve_all_damage = true;
+        }
+        Ok(tracker)
+    }
+
     /// Create a new damage tracker on a fresh X11 connection.
     /// Returns `None` if XDamage is unavailable (graceful fallback).
     pub fn new(display: &str) -> anyhow::Result<Option<Self>> {
@@ -746,8 +747,7 @@ impl DamageTracker {
         if display.is_empty() {
             return Ok(None);
         }
-        std::env::set_var("DISPLAY", display);
-        let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)?;
+        let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(Some(display))?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
 
@@ -757,6 +757,7 @@ impl DamageTracker {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8)
         });
+        let damage_geometry = (screen.width_in_pixels, screen.height_in_pixels);
         let input_bypass_ms = std::env::var("BPANE_DAMAGE_INPUT_BYPASS_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -800,6 +801,10 @@ impl DamageTracker {
                     blink_history: Vec::new(),
                     consecutive_small_damage: 0,
                     last_small_damage_sent: None,
+                    preserve_all_damage: false,
+                    bounds_untrusted: true,
+                    damage_geometry,
+                    last_observation: Default::default(),
                 }))
             }
             Err(e) => {
@@ -820,6 +825,10 @@ impl DamageTracker {
 
         if !self.dirty {
             return false;
+        }
+
+        if self.preserve_all_damage {
+            return true;
         }
 
         let bypass_small_damage_filters = self.has_recent_input_activity();
@@ -939,6 +948,11 @@ impl DamageTracker {
             match self.conn.poll_for_event() {
                 Ok(Some(event)) => {
                     if let x11rb::protocol::Event::DamageNotify(notify) = event {
+                        let geometry = (notify.geometry.width, notify.geometry.height);
+                        if geometry != self.damage_geometry {
+                            self.bounds_untrusted = true;
+                        }
+                        self.damage_geometry = geometry;
                         if !self.dirty {
                             self.first_damage_at = Some(std::time::Instant::now());
                         }
@@ -955,10 +969,106 @@ impl DamageTracker {
                 Err(e) => {
                     tracing::warn!("DamageTracker: error polling events: {e}");
                     self.dirty = true;
+                    self.bounds_untrusted = true;
                     break;
                 }
             }
         }
+    }
+
+    /// Sleep until X11 has activity, without burning CPU on a polling loop.
+    /// The finite timeout also lets the caller service cache misses/disconnects.
+    pub fn wait_for_damage(&mut self, timeout: std::time::Duration) {
+        use std::os::fd::AsRawFd;
+        self.drain_events();
+        if self.dirty {
+            return;
+        }
+        let mut descriptor = libc::pollfd {
+            fd: self.conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if result < 0 || descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        {
+            self.force_refresh();
+            // A broken X socket must not turn the capture thread into a spin.
+            std::thread::sleep(timeout);
+        }
+    }
+
+    /// Freeze this frame's dirty bounds and acknowledge the server BEFORE
+    /// GetImage. The round trip orders the acknowledgement ahead of capture,
+    /// even though capture uses another X11 connection. Never clear events
+    /// after the frame has been read/encoded/sent.
+    pub fn begin_capture(&mut self) -> Option<(u16, u16, u16, u16)> {
+        use super::damage_observation::{DamageObservation, DamageReason};
+        self.drain_events();
+        let acknowledged = self
+            .conn
+            .damage_subtract(self.damage_id, x11rb::NONE, x11rb::NONE)
+            .ok()
+            .and_then(|cookie| cookie.check().ok())
+            .is_some();
+        self.drain_events();
+        let raw_bounds = self.damage_bounding_box();
+        let bounds = if self.bounds_untrusted {
+            None
+        } else {
+            raw_bounds
+        };
+        self.last_observation = DamageObservation {
+            rects: self.damage_rects.len(),
+            bounds: raw_bounds,
+            geometry: self.damage_geometry,
+            reason: if !acknowledged {
+                DamageReason::AcknowledgeFailed
+            } else if self.bounds_untrusted {
+                DamageReason::Invalidated
+            } else if bounds.is_none() {
+                DamageReason::Empty
+            } else {
+                DamageReason::Known
+            },
+        };
+        self.bounds_untrusted = false;
+        self.dirty = false;
+        self.first_damage_at = None;
+        self.damage_rects.clear();
+        if !acknowledged {
+            self.force_refresh();
+            return None;
+        }
+        bounds
+    }
+
+    pub fn force_refresh(&mut self) {
+        self.bounds_untrusted = true;
+        self.dirty = true;
+        self.first_damage_at = Some(std::time::Instant::now());
+        self.damage_rects.clear();
+    }
+
+    /// No regional readback/dirty filtering against a different root geometry.
+    pub fn begin_capture_for_size(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Option<(u16, u16, u16, u16)> {
+        let bounds = self.begin_capture();
+        if self.damage_geometry != (width, height) {
+            self.last_observation.reason =
+                super::damage_observation::DamageReason::GeometryMismatch;
+        }
+        (self.damage_geometry == (width, height))
+            .then_some(bounds)
+            .flatten()
+    }
+
+    pub(crate) fn observation(&self) -> super::damage_observation::DamageObservation {
+        self.last_observation
     }
 
     fn has_recent_input_activity(&self) -> bool {
@@ -1182,6 +1292,23 @@ pub struct DamageRect {
 
 #[cfg(not(target_os = "linux"))]
 impl DamageTracker {
+    pub fn begin_capture_for_size(
+        &mut self,
+        _width: u16,
+        _height: u16,
+    ) -> Option<(u16, u16, u16, u16)> {
+        None
+    }
+    pub(crate) fn observation(&self) -> super::damage_observation::DamageObservation {
+        Default::default()
+    }
+    pub fn for_tile_capture(
+        _display: &str,
+        _input_activity_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> anyhow::Result<Option<Self>> {
+        Ok(None)
+    }
+
     pub fn new(_display: &str) -> anyhow::Result<Option<Self>> {
         Ok(None)
     }
@@ -1200,6 +1327,16 @@ impl DamageTracker {
     }
 
     pub fn reset(&mut self) {}
+
+    pub fn begin_capture(&mut self) -> Option<(u16, u16, u16, u16)> {
+        None
+    }
+
+    pub fn force_refresh(&mut self) {}
+
+    pub fn wait_for_damage(&mut self, timeout: std::time::Duration) {
+        std::thread::sleep(timeout);
+    }
 
     pub fn damage_bounding_box(&self) -> Option<(u16, u16, u16, u16)> {
         None
@@ -1254,6 +1391,174 @@ mod tests {
             eprintln!("DISPLAY not set — skipping integration test");
             String::new()
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn paint_root_rect(display: &str, x: i16, color: u32) {
+        use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+        let (conn, screen) =
+            x11rb::rust_connection::RustConnection::connect(Some(display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let gc = conn.generate_id().unwrap();
+        conn.create_gc(gc, root, &CreateGCAux::new().foreground(color))
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.poly_fill_rectangle(
+            root,
+            gc,
+            &[Rectangle {
+                x,
+                y: 10,
+                width: 2,
+                height: 2,
+            }],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    }
+
+    /// Requires a disposable, otherwise idle X11 display. A repaint arriving
+    /// while encoding must still be pending for the next capture.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn tile_damage_survives_processing_window() {
+        let display = display_or_skip();
+        if display.is_empty() {
+            return;
+        }
+        let mut tracker = DamageTracker::for_tile_capture(&display, Default::default())
+            .unwrap()
+            .unwrap();
+        tracker.begin_capture();
+        paint_root_rect(&display, 10, 0x010203);
+        assert!(tracker.poll());
+        let bounds = tracker.begin_capture().unwrap();
+        assert!(bounds.0 <= 10 && bounds.0 + bounds.2 >= 12);
+        assert!(!tracker.poll(), "acknowledgement must not self-trigger");
+        // Simulate X rendering after our image read, during tile encoding.
+        paint_root_rect(&display, 100, 0x040506);
+        assert!(tracker.poll(), "a later repaint must not be discarded");
+        let bounds = tracker.begin_capture().unwrap();
+        assert!(bounds.0 <= 100 && bounds.0 + bounds.2 >= 102);
+        assert!(!tracker.poll());
+    }
+
+    /// NON_EMPTY events that arrive after the acknowledgement must remain
+    /// available to the next capture, including when the server already has
+    /// damage and therefore sends no new notification for a later repaint.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn nonempty_damage_remains_pending_until_next_capture() {
+        let display = display_or_skip();
+        if display.is_empty() {
+            return;
+        }
+        let mut backend = X11CaptureBackend::new(&display, 0, 0).unwrap();
+        backend.capture_frame().unwrap().unwrap();
+        // Start the same acknowledgement/image-read window as capture_frame.
+        let damage_id = backend.damage_id.expect("test requires XDamage");
+        backend
+            .conn
+            .damage_subtract(damage_id, x11rb::NONE, x11rb::NONE)
+            .unwrap()
+            .check()
+            .unwrap();
+        paint_root_rect(&display, 30, 0x112233);
+        // Reading pixels must not consume the DamageNotify queued on this
+        // connection. A second paint occurs while its NON_EMPTY region is set.
+        backend.capture_region_raw(0, 0, 64, 64).unwrap();
+        paint_root_rect(&display, 30, 0x445566);
+        backend.damage_dirty = false;
+        assert!(backend.capture_frame().unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn tile_damage_preserves_small_repeated_final_updates() {
+        let display = display_or_skip();
+        if display.is_empty() {
+            return;
+        }
+        let mut tracker = DamageTracker::for_tile_capture(&display, Default::default())
+            .unwrap()
+            .unwrap();
+        tracker.begin_capture();
+        for color in 1..=8 {
+            paint_root_rect(&display, 20, color);
+            assert!(
+                tracker.poll(),
+                "small update {color} must not be blink/idle-suppressed"
+            );
+            tracker.begin_capture();
+        }
+        assert!(!tracker.poll());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn tile_shm_capture_reuses_caller_buffer() {
+        let display = display_or_skip();
+        if display.is_empty() {
+            return;
+        }
+        let mut backend = X11CaptureBackend::new(&display, 0, 0).unwrap();
+        assert!(backend.shm.is_some(), "test requires MIT-SHM");
+        let mut data = Vec::new();
+        backend
+            .capture_region_raw_into(0, 0, 32, 24, &mut data)
+            .unwrap();
+        let ptr = data.as_ptr();
+        let capacity = data.capacity();
+        for _ in 0..8 {
+            backend
+                .capture_region_raw_into(0, 0, 32, 24, &mut data)
+                .unwrap();
+            assert_eq!(data.len(), 32 * 24 * 4);
+            assert_eq!(data.capacity(), capacity);
+            assert_eq!(
+                data.as_ptr(),
+                ptr,
+                "steady-state frame must reuse allocation"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn tile_geometry_refresh_grows_undersized_shm() {
+        let display = display_or_skip();
+        if display.is_empty() {
+            return;
+        }
+        let mut backend = X11CaptureBackend::new(&display, 0, 0).unwrap();
+        let old = backend.shm.take().expect("test requires MIT-SHM");
+        backend
+            .conn
+            .shm_detach(old.seg_id)
+            .unwrap()
+            .check()
+            .unwrap();
+        drop(old);
+        // Model the same state as an external framebuffer growth: the saved
+        // SHM capacity is smaller than the server's current root geometry.
+        backend.shm = Some(ShmSegment::allocate(&backend.conn, 16, 16).unwrap());
+        let old_id = backend.shm.as_ref().unwrap().seg_id;
+        let (w, h) = backend.refresh_screen_size();
+        let segment = backend.shm.as_ref().unwrap();
+        assert_ne!(segment.seg_id, old_id);
+        assert!(segment.size >= w as usize * h as usize * 4);
+        let mut data = Vec::new();
+        backend
+            .capture_region_raw_into(0, 0, w as u16, h as u16, &mut data)
+            .unwrap();
+        assert_eq!(data.len(), w as usize * h as usize * 4);
     }
 
     /// After construction, `damage_dirty` must be `true` so the first

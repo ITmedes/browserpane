@@ -38,6 +38,7 @@ pub async fn run(
     scroll_tx: &std::sync::mpsc::Sender<(i16, i16)>,
     text_input_tx: &std::sync::mpsc::Sender<std::time::Instant>,
     cache_miss_tx: &std::sync::mpsc::Sender<(u32, u16, u16, u64)>,
+    picture_paused: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<()> {
     let mut ping_seq: u32 = 0;
     let mut ping_timer = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -71,6 +72,11 @@ pub async fn run(
                 match msg {
                     Some(frame) => {
                         match Message::from_frame(&frame) {
+                            // From the gateway: no viewer can see the picture
+                            // (`true`), or one can again. The tile loop reads it.
+                            Ok(Message::Control(ControlMessage::ViewerVisibility { hidden })) => {
+                                picture_paused.store(hidden, std::sync::atomic::Ordering::Relaxed);
+                            }
                             Ok(Message::Control(ctrl)) => {
                                 handle_control_ffmpeg(ctrl, &to_gateway, cmd_tx).await;
                             }

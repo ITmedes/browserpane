@@ -6,6 +6,24 @@ use super::*;
 use crate::session_hub::{BrowserClientRole, ClientHandle};
 
 #[tokio::test]
+async fn gpu_mode_allows_one_ack_owner_and_rejoins_after_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("gpu.sock");
+    let sock_str = sock.to_str().unwrap();
+    let agent = mock_agent(sock_str).await;
+    let mut hub = SessionHub::new(sock_str, 10, false).await.unwrap();
+    hub.gpu_single_viewer = true;
+    let owner = hub.subscribe().await.unwrap();
+    assert!(matches!(
+        hub.subscribe().await,
+        Err(SubscribeError::ViewerLimitReached { .. })
+    ));
+    hub.unsubscribe(owner.client_id).await;
+    assert!(hub.subscribe().await.unwrap().is_owner);
+    agent.abort();
+}
+
+#[tokio::test]
 async fn first_subscriber_is_owner() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("test.sock");

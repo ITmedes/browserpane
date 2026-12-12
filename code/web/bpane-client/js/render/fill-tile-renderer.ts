@@ -32,9 +32,12 @@ export class FillTileRenderer {
       glRenderer.drawFill(rect.x, rect.y, rect.w, rect.h, r, g, b, a);
     } else {
       const canvasContext = ctx!;
-      if (canvasContext !== this.lastCanvasCtx || rgba !== this.lastCanvasRgba) {
-        this.lastCanvasFillStyle = `rgba(${r},${g},${b},${a})`;
-        canvasContext.fillStyle = this.lastCanvasFillStyle;
+      if (canvasContext !== this.lastCanvasCtx || rgba !== this.lastCanvasRgba
+        || canvasContext.fillStyle !== this.lastCanvasFillStyle) {
+        canvasContext.fillStyle = `rgba(${r},${g},${b},${a})`;
+        // Canvas resize resets drawing state without changing context identity.
+        // Retain its canonical CSS form (e.g. #rrggbb), not our input spelling.
+        this.lastCanvasFillStyle = canvasContext.fillStyle as string;
         this.lastCanvasCtx = canvasContext;
         this.lastCanvasRgba = rgba;
       }

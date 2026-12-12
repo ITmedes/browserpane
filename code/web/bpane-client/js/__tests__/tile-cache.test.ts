@@ -336,6 +336,47 @@ describe('TileCache', () => {
     expect(byteCache.bytes).toBe(tileBytes);
     expect(byteCache.evictions).toBe(1);
   });
+
+  it('reserves incoming bytes and permits exact budget fits', () => {
+    const bounded = new TileCache(10, 20);
+    bounded.set(1n, mockImageData(2, 1));
+    bounded.set(2n, mockImageData(3, 1));
+    expect(bounded.bytes).toBe(20);
+    expect(bounded.size).toBe(2);
+    bounded.set(3n, mockImageData(4, 1));
+    expect(bounded.bytes).toBe(16);
+    expect(bounded.size).toBe(1);
+    expect(bounded.evictions).toBe(2);
+  });
+
+  it('enforces the byte cap when replacing a smaller entry', () => {
+    const bounded = new TileCache(10, 20);
+    bounded.set(1n, mockImageData(1, 1));
+    bounded.set(2n, mockImageData(3, 1));
+    bounded.set(1n, mockImageData(4, 1));
+    expect(bounded.bytes).toBe(16);
+    expect(bounded.has(2n)).toBe(false);
+  });
+
+  it('does not retain oversized tiles or close caller-owned uncached bitmaps', () => {
+    const bounded = new TileCache(10, 20);
+    bounded.set(1n, mockImageData(1, 1));
+    const oversized = mockBitmap();
+    bounded.set(2n, oversized);
+    expect(bounded.size).toBe(1);
+    expect(bounded.bytes).toBe(4);
+    expect(oversized.close).not.toHaveBeenCalled();
+    new TileCache(0).set(1n, oversized);
+    expect(oversized.close).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the same bitmap without closing its replacement identity', () => {
+    const bitmap = mockBitmap();
+    cache.set(1n, bitmap);
+    cache.set(1n, bitmap);
+    expect(bitmap.close).not.toHaveBeenCalled();
+    expect(cache.bytes).toBe(64 * 64 * 4);
+  });
 });
 
 // ── parseTileMessage tests ──────────────────────────────────────────

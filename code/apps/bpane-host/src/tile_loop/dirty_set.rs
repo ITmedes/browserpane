@@ -3,8 +3,21 @@
 
 use crate::tiles;
 
+fn tile_intersects_damage(
+    coord: tiles::TileCoord,
+    grid: &tiles::TileGrid,
+    offset_y: u16,
+    damage: tiles::Rect,
+) -> bool {
+    let intersects = |offset| {
+        let rect = crate::scroll::residual::offset_tile_rect_for_emit(coord, grid, offset);
+        rect.w > 0 && rect.h > 0 && rect.overlaps(&damage)
+    };
+    intersects(0) || (offset_y != 0 && intersects(offset_y))
+}
+
 impl super::TileCaptureThread {
-    fn refresh_full_emit_coords(&mut self) {
+    pub(super) fn refresh_full_emit_coords(&mut self) {
         let emit_rows = if self.grid_offset_y > 0 {
             self.grid.rows + 1
         } else {
@@ -25,21 +38,21 @@ impl super::TileCaptureThread {
         self.refresh_full_emit_coords();
         // Narrow dirty set to tiles overlapping XDamage bounding box.
         let all_dirty: Vec<tiles::TileCoord> = if !force_refresh {
-            if let Some(ref dt) = self.damage {
-                if let Some((dx, dy, dw, dh)) = dt.damage_bounding_box() {
-                    let ts = self.tile_size as u16;
-                    let dx2 = dx.saturating_add(dw);
-                    let dy2 = dy.saturating_add(dh);
+            if self.damage.is_some() {
+                if let Some((dx, dy, dw, dh)) = self.frame_damage_bounds {
                     self.full_emit_coords
                         .iter()
                         .copied()
                         .filter(|coord| {
-                            let tx = coord.col * ts;
-                            let ty = coord.row * ts;
-                            let tx2 = tx.saturating_add(ts);
-                            let ty2 = ty.saturating_add(ts);
-                            // AABB overlap test
-                            tx < dx2 && tx2 > dx && ty < dy2 && ty2 > dy
+                            // Either draw grid may own this coordinate. In a
+                            // shifted grid the damaged pixel can be in the
+                            // next logical row, including the clipped bottom.
+                            tile_intersects_damage(
+                                *coord,
+                                &self.grid,
+                                self.grid_offset_y,
+                                tiles::Rect::new(dx, dy, dw, dh),
+                            )
                         })
                         .collect()
                 } else {
@@ -52,5 +65,39 @@ impl super::TileCaptureThread {
             self.full_emit_coords.clone()
         };
         all_dirty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_filter_covers_shifted_rows_and_clipped_bottom_without_losing_static_pixels() {
+        let grid = tiles::TileGrid::new(128, 128, 64);
+        assert!(tile_intersects_damage(
+            tiles::TileCoord::new(0, 1),
+            &grid,
+            17,
+            tiles::Rect::new(0, 48, 1, 1)
+        ));
+        assert!(tile_intersects_damage(
+            tiles::TileCoord::new(0, 0),
+            &grid,
+            17,
+            tiles::Rect::new(0, 48, 1, 1)
+        ));
+        assert!(tile_intersects_damage(
+            tiles::TileCoord::new(0, 2),
+            &grid,
+            17,
+            tiles::Rect::new(0, 127, 1, 1)
+        ));
+        assert!(!tile_intersects_damage(
+            tiles::TileCoord::new(1, 2),
+            &grid,
+            17,
+            tiles::Rect::new(0, 127, 1, 1)
+        ));
     }
 }

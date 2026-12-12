@@ -139,4 +139,45 @@ describe('TileBatchSequencer', () => {
 
     expect(appliedFrames).toEqual([5, 1]);
   });
+
+  it('blocks dependent deltas after a thrown draw and recovers on a grid epoch reset', async () => {
+    const onError = vi.fn();
+    const sequencer = new TileBatchSequencer(onError);
+    const applied = vi.fn(() => true);
+    sequencer.enqueueBatch(1, [], () => { throw new Error('upload failed'); });
+    sequencer.enqueueBatch(2, [], applied);
+    await sequencer.flush();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(applied).not.toHaveBeenCalled();
+    sequencer.invalidate();
+    sequencer.enqueueBatch(3, [], applied);
+    await sequencer.flush();
+    expect(applied).toHaveBeenCalledOnce();
+  });
+
+  it('contains rejected async draws and throwing observers without poisoning future epochs', async () => {
+    const sequencer = new TileBatchSequencer(() => { throw new Error('observer failed'); });
+    sequencer.enqueueBatch(1, [], async () => { throw new Error('decode failed'); });
+    await expect(sequencer.flush()).resolves.toBeUndefined();
+    sequencer.reset();
+    const applied = vi.fn(() => true);
+    sequencer.enqueueBatch(1, [], applied);
+    await sequencer.flush();
+    expect(applied).toHaveBeenCalledOnce();
+  });
+
+  it('does not let an old rejected batch invalidate a fresh grid epoch', async () => {
+    const onError = vi.fn();
+    const sequencer = new TileBatchSequencer(onError);
+    const deferred = createDeferred();
+    sequencer.enqueueBatch(1, [], async () => { await deferred.promise; throw new Error('stale'); });
+    await Promise.resolve();
+    sequencer.invalidate();
+    const applied = vi.fn(() => true);
+    sequencer.enqueueBatch(2, [], applied);
+    deferred.resolve();
+    await sequencer.flush();
+    expect(onError).not.toHaveBeenCalled();
+    expect(applied).toHaveBeenCalledOnce();
+  });
 });

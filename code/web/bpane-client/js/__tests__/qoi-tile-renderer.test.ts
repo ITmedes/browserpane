@@ -107,7 +107,31 @@ describe('QoiTileRenderer', () => {
     });
   });
 
-  it('caches but does not draw when shouldDraw rejects a stale completion', () => {
+  it('reuses the exact immutable decoded tile on a same-hash resend', () => {
+    const cache = new TileCache();
+    const ctx = createCanvasContext();
+    const renderer = new QoiTileRenderer();
+    const args = { cache, hash: 55n, data: createPngLikeQoi(), rect: { x: 0, y: 0, w: 1, h: 1 }, ctx, glRenderer: null };
+    renderer.draw(args);
+    const original = cache.get(55n);
+    const replace = vi.spyOn(cache, 'set');
+    expect(renderer.draw(args)).toMatchObject({ redundant: true });
+    expect(cache.get(55n)).toBe(original);
+    expect(replace).not.toHaveBeenCalled();
+    expect(ctx.putImageData).toHaveBeenLastCalledWith(original, 0, 0);
+  });
+
+  it('does not reuse a same-hash tile with different dimensions', () => {
+    const cache = new TileCache();
+    const wrongShape = { width: 2, height: 1, data: new Uint8ClampedArray(8) } as ImageData;
+    cache.set(56n, wrongShape);
+    const renderer = new QoiTileRenderer();
+    renderer.draw({ cache, hash: 56n, data: createPngLikeQoi(), rect: { x: 0, y: 0, w: 1, h: 1 }, ctx: createCanvasContext(), glRenderer: null });
+    expect(cache.get(56n)?.width).toBe(1);
+    expect(cache.get(56n)).not.toBe(wrongShape);
+  });
+
+  it('does not mutate the new epoch cache when shouldDraw rejects stale work', () => {
     const cache = new TileCache();
     const ctx = createCanvasContext();
     const renderer = new QoiTileRenderer();
@@ -122,12 +146,8 @@ describe('QoiTileRenderer', () => {
       shouldDraw: () => false,
     });
 
-    expect(result).toEqual({
-      kind: 'cached',
-      redundant: false,
-      decodedBytes: createPngLikeQoi().byteLength,
-    });
-    expect(cache.get(8n)).toBeInstanceOf(ImageData);
+    expect(result).toEqual({ kind: 'skipped', reason: 'stale' });
+    expect(cache.has(8n)).toBe(false);
     expect(ctx.putImageData).not.toHaveBeenCalled();
   });
 
@@ -167,6 +187,15 @@ describe('QoiTileRenderer', () => {
     });
 
     expect(result).toEqual({ kind: 'miss', reason: 'decode-failed' });
+  });
+
+  it('keeps zero-hash repair tiles out of the GPU cache too', () => {
+    const glRenderer = createWebGLRenderer();
+    new QoiTileRenderer().draw({
+      cache: new TileCache(), hash: 0n, data: createPngLikeQoi(),
+      rect: { x: 0, y: 0, w: 1, h: 1 }, ctx: null, glRenderer: glRenderer as any,
+    });
+    expect(glRenderer.drawTileImageData).toHaveBeenCalledWith(0, 0, 1, 1, expect.any(ImageData), false);
   });
 
   it('reports a size mismatch when decoded dimensions do not match the target rect', () => {

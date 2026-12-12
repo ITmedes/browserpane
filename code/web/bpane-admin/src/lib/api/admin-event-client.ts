@@ -48,7 +48,7 @@ export class AdminEventClient {
     this.#baseUrl = new URL(options.baseUrl);
     this.#accessTokenProvider = options.accessTokenProvider;
     this.#onAuthenticationFailure = options.onAuthenticationFailure;
-    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#stream = new AdminEventStreamClient({
       baseUrl: this.#baseUrl,
       issueAccessToken: () => this.#issueAccessToken(),

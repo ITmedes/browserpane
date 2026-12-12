@@ -105,6 +105,17 @@ describe('CacheHitTileRenderer', () => {
     expect(ctx.putImageData).not.toHaveBeenCalled();
   });
 
+  it('never stretches a same-hash bitmap with the wrong tile shape', () => {
+    const cache = new TileCache();
+    cache.set(6n, createBitmap(32, 64));
+    const glRenderer = createWebGLRenderer();
+    const result = new CacheHitTileRenderer().draw({
+      cache, hash: 6n, rect: { x: 0, y: 0, w: 64, h: 32 }, ctx: null, glRenderer: glRenderer as any,
+    });
+    expect(result).toEqual({ kind: 'miss', reason: 'size-mismatch' });
+    expect(glRenderer.drawTileImageBitmap).not.toHaveBeenCalled();
+  });
+
   it('skips drawing when the rect is unavailable or there is no active output', () => {
     const cache = new TileCache();
     cache.set(7n, createBitmap());

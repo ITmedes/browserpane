@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail};
 use tracing::{info, warn};
 use wtransport::Identity;
 
-use crate::config::Config;
+use crate::config::{Config, GatewayConfig};
 use crate::session_control::SessionStore;
 use crate::session_manager::{
     SessionManager, SessionManagerBrokerConfig, SessionManagerConfig, SessionManagerDockerConfig,
@@ -20,18 +20,15 @@ use super::{
 
 impl RuntimeServices {
     pub(in crate::app) async fn build(config: &Config) -> anyhow::Result<Self> {
-        let bind_addr =
-            parse_socket_addr(&config.gateway.bind, config.gateway.port, "gateway bind")?;
-        let api_bind_addr = parse_socket_addr(
-            &config.gateway.bind,
-            config.gateway.api_port,
-            "gateway API bind",
-        )?;
+        let (bind_addr, api_bind_addr) = gateway_bind_addresses(&config.gateway)?;
         let identity = build_identity(config).await?;
-        let registry = Arc::new(SessionRegistry::new(
-            config.gateway.max_viewers,
-            config.gateway.exclusive_browser_owner,
-        ));
+        let registry = Arc::new(
+            SessionRegistry::new(
+                config.gateway.max_viewers,
+                config.gateway.exclusive_browser_owner,
+            )
+            .with_hidden_viewer_pause(config.gateway.pause_hidden_viewers),
+        );
         let session_manager = Arc::new(SessionManager::new(build_session_manager_config(config)?)?);
         let session_store = build_session_store(config, &session_manager).await?;
         session_manager
@@ -62,10 +59,55 @@ async fn build_identity(config: &Config) -> anyhow::Result<Identity> {
     }
 }
 
+fn gateway_bind_addresses(config: &GatewayConfig) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    let transport = parse_socket_addr(&config.bind, config.port, "gateway bind")?;
+    let api = parse_socket_addr(
+        config.api_bind.as_deref().unwrap_or(&config.bind),
+        config.api_port,
+        "gateway API bind",
+    )?;
+    Ok((transport, api))
+}
+
 fn parse_socket_addr(bind: &str, port: u16, label: &str) -> anyhow::Result<SocketAddr> {
     format!("{bind}:{port}")
         .parse()
         .map_err(|error| anyhow!("invalid {label} address '{bind}:{port}': {error}"))
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::gateway_bind_addresses;
+    use crate::config::Config;
+    use clap::Parser;
+
+    #[test]
+    fn omitted_api_bind_preserves_existing_bind_contract() {
+        let config = Config::parse_from(["bpane-gateway", "--bind", "192.0.2.1"]);
+        let (transport, api) = gateway_bind_addresses(&config.gateway).unwrap();
+        assert_eq!(transport.to_string(), "192.0.2.1:4433");
+        assert_eq!(api.to_string(), "192.0.2.1:8932");
+    }
+
+    #[test]
+    fn private_api_bind_does_not_move_public_transport() {
+        let config = Config::parse_from([
+            "bpane-gateway",
+            "--bind",
+            "0.0.0.0",
+            "--api-bind",
+            "127.0.0.1",
+        ]);
+        let (transport, api) = gateway_bind_addresses(&config.gateway).unwrap();
+        assert_eq!(transport.to_string(), "0.0.0.0:4433");
+        assert_eq!(api.to_string(), "127.0.0.1:8932");
+    }
+
+    #[test]
+    fn invalid_api_bind_fails_without_falling_back_to_public() {
+        let config = Config::parse_from(["bpane-gateway", "--api-bind", "not-an-address"]);
+        assert!(gateway_bind_addresses(&config.gateway).is_err());
+    }
 }
 
 pub(in crate::app) fn build_session_manager_config(

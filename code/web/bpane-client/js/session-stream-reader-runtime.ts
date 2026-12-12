@@ -7,6 +7,12 @@ export interface SessionStreamReaderRuntimeInput {
   onReadError?: (error: unknown) => void;
 }
 
+/**
+ * How reading a stream ended: `ended` at the stream's end or the session's,
+ * `failed` when reading or handling a frame failed while connected.
+ */
+export type StreamReadOutcome = 'ended' | 'failed';
+
 export class SessionStreamReaderRuntime {
   private readonly isConnected: () => boolean;
   private readonly recordRx: (channelId: number, bytes: number) => void;
@@ -20,15 +26,23 @@ export class SessionStreamReaderRuntime {
     this.onReadError = input.onReadError;
   }
 
-  async readStream(stream: WebTransportBidirectionalStream): Promise<void> {
+  /**
+   * Reads the frames of one stream: the main stream or the urgent stream.
+   * A stream it stops reading before its end (the session disconnected, or
+   * reading or handling a frame failed) is cancelled, so that the gateway
+   * learns of it instead of writing into a stream nobody reads.
+   */
+  async readStream(stream: { readable: ReadableStream }): Promise<StreamReadOutcome> {
     const reader = stream.readable.getReader();
     let buffer = new Uint8Array(128 * 1024);
     let bufferLength = 0;
+    let atEnd = false;
 
     try {
       while (this.isConnected()) {
         const { value, done } = await reader.read();
         if (done) {
+          atEnd = true;
           break;
         }
         if (!value) {
@@ -56,11 +70,17 @@ export class SessionStreamReaderRuntime {
         }
         bufferLength = remaining.length;
       }
+      return 'ended';
     } catch (error) {
       if (!this.isConnected()) {
-        return;
+        return 'ended';
       }
       this.onReadError?.(error);
+      return 'failed';
+    } finally {
+      if (!atEnd) {
+        Promise.resolve().then(() => reader.cancel()).catch(() => {});
+      }
     }
   }
 

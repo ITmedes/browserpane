@@ -1,4 +1,7 @@
+pub(crate) mod damage_observation;
 pub mod ffmpeg;
+pub(crate) mod readback_timing;
+pub(crate) mod region;
 pub mod x11;
 
 /// A captured framebuffer.

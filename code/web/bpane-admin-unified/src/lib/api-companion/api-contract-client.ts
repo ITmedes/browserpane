@@ -35,7 +35,7 @@ export class ApiContractClient {
 
   constructor(options: ApiContractClientOptions) {
     this.#baseUrl = options.baseUrl;
-    this.#fetch = options.fetchImpl ?? fetch;
+    this.#fetch = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
   async load(): Promise<ApiContractEvidence> {

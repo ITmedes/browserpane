@@ -127,7 +127,14 @@ async fn workflow_runs_expose_source_snapshot_content_to_owner_and_automation_ac
     let owner_bytes = response_bytes(owner_download).await;
     let mut owner_zip = ZipArchive::new(Cursor::new(owner_bytes.clone())).unwrap();
     let owner_names = (0..owner_zip.len())
-        .map(|index| owner_zip.by_index(index).unwrap().name().to_string())
+        .map(|index| {
+            owner_zip
+                .by_index(index)
+                .unwrap()
+                .name()
+                .unwrap()
+                .into_owned()
+        })
         .collect::<Vec<_>>();
     assert!(owner_names.contains(&"workflows/demo.ts".to_string()));
     assert!(owner_names.contains(&"workflows/helper.txt".to_string()));

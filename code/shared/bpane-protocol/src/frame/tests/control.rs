@@ -131,3 +131,33 @@ fn control_truncated() {
         Err(FrameError::BufferTooShort { .. })
     ));
 }
+
+#[test]
+fn viewer_visibility_round_trip() {
+    for hidden in [false, true] {
+        let msg = ControlMessage::ViewerVisibility { hidden };
+        let encoded = msg.encode();
+        assert_eq!(encoded, vec![0x0D, u8::from(hidden)]);
+        assert_eq!(msg, ControlMessage::decode(&encoded).unwrap());
+        assert_eq!(
+            Message::from_frame(&msg.to_frame()).unwrap(),
+            Message::Control(msg)
+        );
+    }
+}
+
+#[test]
+fn viewer_visibility_rejects_other_values_and_lengths() {
+    assert!(matches!(
+        ControlMessage::decode(&[0x0D, 2]),
+        Err(FrameError::InvalidFieldValue { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode(&[0x0D]),
+        Err(FrameError::BufferTooShort { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode(&[0x0D, 1, 0]),
+        Err(FrameError::TrailingData(1))
+    ));
+}

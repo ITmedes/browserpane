@@ -7,11 +7,15 @@
 mod cdp_hints;
 mod cdp_scroll;
 mod cdp_scroll_track;
+mod classification_hashes;
 mod classify;
 mod dirty_set;
 mod emit;
 pub(crate) mod frame_types;
 mod h264_region;
+mod pause;
+mod readback;
+mod readback_choice;
 mod resize;
 mod run;
 mod scroll_emit;
@@ -21,6 +25,10 @@ mod scroll_resolve;
 mod scroll_send;
 mod scroll_trust;
 
+#[cfg(all(test, target_os = "linux"))]
+mod classify_integration_tests;
+#[cfg(test)]
+mod integrity_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,7 +55,10 @@ pub struct TileCaptureThread {
     pub(crate) h264_mode: H264Mode,
     pub(crate) tile_size: u16,
     pub(crate) tile_codec: tiles::emitter::TileCodec,
+    /// `BPANE_TILE_GROUP=zstd`: draw commands leave in compressed groups.
+    pub(crate) tile_grouper: Option<tiles::group::TileGrouper>,
     pub(crate) video_classification_enabled: bool,
+    pub(crate) damage_analysis: bool,
     pub(crate) scroll_copy_quantum_px: u16,
     pub(crate) base_frame_interval: std::time::Duration,
     pub(crate) scroll_active_frame_interval: std::time::Duration,
@@ -63,6 +74,9 @@ pub struct TileCaptureThread {
     pub(crate) damage: Option<capture::x11::DamageTracker>,
     pub(crate) screen_w: u16,
     pub(crate) screen_h: u16,
+    pub(crate) frame_damage_bounds: Option<(u16, u16, u16, u16)>,
+    pub(crate) capture_scratch: Vec<u8>,
+    readback: readback::DamageReadback,
 
     // ── Grid & emitter ───────────────────────────────────────────────
     pub(crate) grid: tiles::TileGrid,
@@ -100,6 +114,7 @@ pub struct TileCaptureThread {
     pub(crate) scroll_small_edge_strip_residual_rows_total: u64,
     pub(crate) scroll_small_edge_strip_residual_area_px_total: u64,
     pub(crate) client_cache_miss_reports_total: u64,
+    pub(crate) scroll_stats_gate: scroll_send::ScrollStatsGate,
     pub(crate) scroll_thin_mode_active: bool,
     pub(crate) scroll_residual_was_active: bool,
     pub(crate) scroll_quiet_frames: u8,
@@ -137,6 +152,9 @@ pub struct TileCaptureThread {
     pub(crate) scroll_rx: std::sync::mpsc::Receiver<(i16, i16)>,
     pub(crate) text_input_rx: std::sync::mpsc::Receiver<std::time::Instant>,
     pub(crate) cache_miss_rx: std::sync::mpsc::Receiver<(u32, u16, u16, u64)>,
+    /// Set while the gateway says no viewer can see the picture (pause.rs).
+    pub(crate) picture_paused: Arc<AtomicBool>,
+    pub(crate) picture_was_paused: bool,
 
     // ── Timing ───────────────────────────────────────────────────────
     pub(crate) last_capture: std::time::Instant,
@@ -166,6 +184,7 @@ impl TileCaptureThread {
             h264_mode,
             tile_size,
             tile_codec,
+            tile_group,
             scroll_copy_quantum_px,
             base_frame_interval,
             scroll_active_frame_interval,
@@ -176,6 +195,8 @@ impl TileCaptureThread {
             cdp_video_tile_margin,
             scroll_thin_mode_enabled,
             video_classification_enabled,
+            damage_readback,
+            damage_analysis,
             ..
         } = config;
 
@@ -202,14 +223,9 @@ impl TileCaptureThread {
             .flat_map(|r| (0..grid.cols).map(move |c| tiles::TileCoord::new(c, r)))
             .collect();
 
-        let damage = capture::x11::DamageTracker::with_options(
-            display,
-            None,
-            None,
-            Some(input_activity.clone()),
-        )
-        .ok()
-        .flatten();
+        let damage = capture::x11::DamageTracker::for_tile_capture(display, input_activity.clone())
+            .ok()
+            .flatten();
         if damage.is_some() {
             debug!("tile capture: XDamage tracking active");
         }
@@ -219,8 +235,15 @@ impl TileCaptureThread {
             h264_mode,
             tile_size,
             tile_codec,
+            // Every run in both settings: the CPU host has no acknowledgement
+            // window to bound what it sends, so it keeps the smaller bytes.
+            tile_grouper: tile_group
+                .on()
+                .then(tiles::group::TileGrouper::new)
+                .flatten(),
             video_classification_enabled,
             scroll_copy_quantum_px,
+            damage_analysis,
             base_frame_interval,
             scroll_active_frame_interval,
             scroll_active_capture_frames,
@@ -233,6 +256,9 @@ impl TileCaptureThread {
             damage,
             screen_w,
             screen_h,
+            frame_damage_bounds: None,
+            capture_scratch: Vec::new(),
+            readback: readback::DamageReadback::new(damage_readback),
             grid,
             emitter,
             full_emit_coords,
@@ -266,6 +292,7 @@ impl TileCaptureThread {
             scroll_small_edge_strip_residual_rows_total: 0,
             scroll_small_edge_strip_residual_area_px_total: 0,
             client_cache_miss_reports_total: 0,
+            scroll_stats_gate: Default::default(),
             scroll_thin_mode_active: false,
             scroll_residual_was_active: false,
             scroll_quiet_frames: 0,
@@ -297,6 +324,8 @@ impl TileCaptureThread {
             scroll_rx,
             text_input_rx,
             cache_miss_rx,
+            picture_paused: Arc::new(AtomicBool::new(false)),
+            picture_was_paused: false,
             last_capture: now,
             last_resize_check: now - std::time::Duration::from_secs(1),
         })

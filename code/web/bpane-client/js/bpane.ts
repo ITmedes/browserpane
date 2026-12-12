@@ -11,6 +11,8 @@ export type {
   SessionClientRole,
   SessionRecordingOptions,
   SessionCapabilities,
+  SessionCaptureSize,
+  SessionDisplayState,
 } from './bpane-types.js';
 export { BpaneSession } from './session/bpane-session.js';
 

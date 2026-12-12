@@ -80,6 +80,27 @@ fn frame_encode_panics_on_oversized_payload() {
 }
 
 #[test]
+#[should_panic(expected = "frame payload too large")]
+fn frame_encode_header_panics_on_oversized_payload() {
+    let payload = vec![0u8; MAX_PAYLOAD_SIZE as usize + 1];
+    let frame = Frame::new(ChannelId::Control, payload);
+    let _ = frame.encode_header();
+}
+
+#[test]
+fn frame_encode_is_exactly_header_then_payload() {
+    for channel in (0x01..=0x0B).map(|id| ChannelId::try_from(id).unwrap()) {
+        for len in [0usize, 1, 255, 256, 65_536, 70_001] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let frame = Frame::new(channel, payload.clone());
+            let mut split = Vec::from(frame.encode_header());
+            split.extend_from_slice(&payload);
+            assert_eq!(frame.encode().as_ref(), split.as_slice());
+        }
+    }
+}
+
+#[test]
 fn frame_encode_max_payload_succeeds() {
     let payload = vec![0u8; 1024];
     let frame = Frame::new(ChannelId::Control, payload);

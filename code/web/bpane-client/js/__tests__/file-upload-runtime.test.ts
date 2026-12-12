@@ -79,6 +79,26 @@ describe('FileUploadRuntime', () => {
     });
   });
 
+  it('waits for the transport to drain before each chunk', async () => {
+    const events: string[] = [];
+    let release!: () => void;
+    let gate = new Promise<void>((resolve) => { release = resolve; });
+    const runtime = new FileUploadRuntime(
+      (_channelId, payload) => { events.push(decodeFileMessage(payload).type); },
+      async () => { events.push('wait'); await gate; },
+    );
+
+    const upload = runtime.uploadFiles([new File([new Uint8Array(64 * 1024 + 1)], 'big.bin')]);
+    await Promise.resolve(); await Promise.resolve();
+    // The header is tiny; no file bytes are read or queued while the stream is congested.
+    expect(events).toEqual(['header', 'wait']);
+
+    release();
+    gate = Promise.resolve();
+    await upload;
+    expect(events).toEqual(['header', 'wait', 'chunk', 'wait', 'chunk', 'complete']);
+  });
+
   it('splits large files into sequential chunks', async () => {
     const sent: Uint8Array[] = [];
     const runtime = new FileUploadRuntime((_channelId, payload) => sent.push(payload));

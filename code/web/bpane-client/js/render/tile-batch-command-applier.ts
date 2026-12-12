@@ -7,8 +7,8 @@ export interface TileBatchCommandApplierCallbacks {
   setVideoRegion(region: { x: number; y: number; w: number; h: number } | null): void;
   drawFill(col: number, row: number, rgba: number): void;
   drawCacheHit(col: number, row: number, hash: bigint, frameSeq: number): void;
-  drawQoi(col: number, row: number, hash: bigint, data: Uint8Array, epoch: number): void;
-  drawZstd(col: number, row: number, hash: bigint, data: Uint8Array, epoch: number): void;
+  drawQoi(col: number, row: number, hash: bigint, data: Uint8Array, epoch: number, frameSeq: number): void;
+  drawZstd(col: number, row: number, hash: bigint, data: Uint8Array, epoch: number, frameSeq: number): void;
 }
 
 export class TileBatchCommandApplier {
@@ -63,11 +63,11 @@ export class TileBatchCommandApplier {
         break;
 
       case 'qoi':
-        this.callbacks.drawQoi(command.col, command.row, command.hash, command.data, epoch);
+        this.callbacks.drawQoi(command.col, command.row, command.hash, command.data, epoch, frameSeq);
         break;
 
       case 'zstd':
-        this.callbacks.drawZstd(command.col, command.row, command.hash, command.data, epoch);
+        this.callbacks.drawZstd(command.col, command.row, command.hash, command.data, epoch, frameSeq);
         break;
 
       case 'video-region':

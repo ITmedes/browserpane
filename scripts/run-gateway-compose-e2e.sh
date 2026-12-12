@@ -96,6 +96,7 @@ trap cleanup EXIT
 
 require_command docker
 require_command curl
+require_command node
 if [[ "$SUITE" != "stack" ]]; then
   require_command cargo
 fi
@@ -103,7 +104,8 @@ fi
 mkdir -p "$ROOT_DIR/dev/certs"
 "$ROOT_DIR/deploy/gen-dev-cert.sh" "$ROOT_DIR/dev/certs" >/dev/null
 
-compose up -d --build keycloak postgres host gateway mcp-bridge web
+node "$ROOT_DIR/scripts/ci/build-compose-images.mjs" --file "$COMPOSE_FILE" --with-dependencies host gateway mcp-bridge web
+compose up -d --no-build keycloak postgres host gateway mcp-bridge web
 
 wait_for_boundary \
   oidc \

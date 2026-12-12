@@ -24,11 +24,12 @@ pub enum ProtocolCapability {
     FileTransfer = 0x000C,
     ExtendedKeyboard = 0x000D,
     ClientAccessState = 0x000E,
+    GpuTileAck = 0x000F,
 }
 
 impl ProtocolCapability {
     /// All capabilities defined by protocol v1, in numeric order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::TileZstd,
         Self::TileCache,
         Self::TileScroll,
@@ -43,6 +44,7 @@ impl ProtocolCapability {
         Self::FileTransfer,
         Self::ExtendedKeyboard,
         Self::ClientAccessState,
+        Self::GpuTileAck,
     ];
 
     /// Return the numeric wire identifier.
@@ -67,6 +69,7 @@ impl ProtocolCapability {
             Self::FileTransfer => "file_transfer",
             Self::ExtendedKeyboard => "extended_keyboard",
             Self::ClientAccessState => "client_access_state",
+            Self::GpuTileAck => "gpu_tile_ack",
         }
     }
 

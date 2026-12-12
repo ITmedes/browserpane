@@ -74,7 +74,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/registry
             target
-          key: compose-rust-1.93.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: compose-rust-1.94.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - name: Verify runtime prerequisites
         run: >-
           node scripts/compose-evidence.mjs run
@@ -86,7 +86,7 @@ jobs:
           node scripts/compose-evidence.mjs run
           --lane gateway-${{ matrix.suite }}
           --stage worker-image --
-          docker compose -f deploy/compose.yml --profile workflow build workflow-worker
+          node scripts/ci/build-compose-images.mjs --file deploy/compose.yml --profile workflow workflow-worker
       - name: Run gateway compose API suite
         run: >-
           node scripts/compose-evidence.mjs run
@@ -178,7 +178,7 @@ jobs:
         run: >-
           node scripts/compose-evidence.mjs run
           --lane browser-integrations --stage worker-image --
-          docker compose -f deploy/compose.yml --profile workflow build workflow-worker
+          node scripts/ci/build-compose-images.mjs --file deploy/compose.yml --profile workflow workflow-worker
       - name: Prepare compose runtime
         run: >-
           node scripts/compose-evidence.mjs run
@@ -291,7 +291,7 @@ jobs:
           node scripts/compose-evidence.mjs run
           --lane admin-${{ matrix.surface }}
           --stage worker-image --
-          docker compose -f deploy/compose.yml --profile workflow build workflow-worker
+          node scripts/ci/build-compose-images.mjs --file deploy/compose.yml --profile workflow workflow-worker
       - name: Prepare compose runtime
         run: >-
           node scripts/compose-evidence.mjs run
