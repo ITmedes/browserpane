@@ -348,7 +348,7 @@ beforeEach(() => {
   canvasGetContextSpy = installCanvasGetContextMock();
 
   // Install mocks on global
-  (globalThis as any).WebTransport = vi.fn(() => mockTransport);
+  (globalThis as any).WebTransport = vi.fn(function () { return mockTransport; });
   (globalThis as any).VideoDecoder = MockVideoDecoder;
   (globalThis as any).EncodedVideoChunk = MockEncodedVideoChunk;
   (globalThis as any).AudioContext = MockAudioContext;
@@ -370,11 +370,11 @@ beforeEach(() => {
   };
 
   // ResizeObserver mock
-  (globalThis as any).ResizeObserver = vi.fn(() => ({
+  (globalThis as any).ResizeObserver = vi.fn(function () { return {
     observe: vi.fn(),
     disconnect: vi.fn(),
     unobserve: vi.fn(),
-  }));
+  }; });
 
   // Clipboard mock
   Object.defineProperty(navigator, 'clipboard', {

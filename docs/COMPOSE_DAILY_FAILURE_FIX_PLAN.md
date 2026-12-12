@@ -49,6 +49,8 @@ work does not implement or close the immutable image-bundle roadmap issue #285.
   all 63 selected CDP tests and full-workspace Clippy pass on Rust 1.93.1.
 - Build retries also require the terminal BuildKit failure to name the package
   download step. Earlier network diagnostics cannot retry a later compile error.
-- The dependency-safety job still reports locked-dependency advisories and an
-  expired RSA exception. This correction does not change advisory policy or
-  approve exceptions; dependency remediation is separate from the Compose fixes.
+- Hosted Compose run 48853559551 passed all five lanes on commit `8c93a470`.
+- Subsequent dependency remediation in the same PR clears the locked-dependency
+  advisories and removes the expired RSA exception without changing policy; see
+  [Dependency safety refresh](DEPENDENCY_SAFETY_REFRESH_PLAN.md). Hosted Compose
+  must also qualify the updated dependency commit.

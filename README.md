@@ -1646,6 +1646,12 @@ blocks RustSec vulnerabilities and npm critical/high findings unless
 `security/dependency-exceptions.json` contains an exact, unexpired approval;
 expired or stale approvals also fail the check.
 
+The current security refresh uses Rust 1.94.1, SQLx 0.9.1's PostgreSQL migration
+components, ZIP 9.0.5, SvelteKit 3, and Vitest 4 for the browser client. Migration
+SQL remains embedded in the gateway with unchanged SHA-384 checksums and SQLx
+locking/transaction handling. No dependency exceptions are currently required.
+See [dependency refresh decisions and validation](docs/DEPENDENCY_SAFETY_REFRESH_PLAN.md).
+
 Rust:
 
 ```bash

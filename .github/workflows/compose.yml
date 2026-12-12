@@ -74,7 +74,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/registry
             target
-          key: compose-rust-1.93.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: compose-rust-1.94.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - name: Verify runtime prerequisites
         run: >-
           node scripts/compose-evidence.mjs run

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { base } from '$app/paths';
+  import { resolve } from '$app/paths';
+  const base = resolve('/').replace(/\/$/, '');
   import { Download, Play, Plug, RefreshCw, Send, Unlock, XCircle } from 'lucide-svelte';
   import AdminMessage from './AdminMessage.svelte';
   import type { AdminMessageFeedback } from './admin-message-types';

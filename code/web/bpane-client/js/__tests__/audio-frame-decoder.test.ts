@@ -114,3 +114,30 @@ describe('decodeAudioFramePayload', () => {
     expect(result).toBeNull();
   });
 });
+
+describe('audio payload boundaries', () => {
+  it.each([{ bytes: [] }, { bytes: [0x57, 0x52, 0x41, 0x31, AUDIO_CODEC_PCM_S16LE] }])('rejects empty PCM $bytes', ({ bytes }) => {
+    expect(decodeAudioFramePayload(makeTransportFrame(new Uint8Array(bytes)))).toBeNull();
+  });
+
+  it.each([0x01, 0x02, 0x04, 0x08, 0x0f, 0x70, 0x80, 0xf0, 0xff])(
+    'keeps stereo ADPCM bounded for high step indexes and nibble %i', (nibble) => {
+      for (const predictor of [32767, -32768]) {
+        const block = new Uint8Array(10);
+        const view = new DataView(block.buffer);
+        view.setInt16(0, predictor, true);
+        view.setInt16(3, predictor, true);
+        block[2] = 255; block[5] = 255;
+        block.fill(nibble, 6);
+        const frame = decodeAudioFramePayload(makeTransportFrame(concatBytes(
+          AUDIO_PAYLOAD_MAGIC, new Uint8Array([AUDIO_CODEC_ADPCM_IMA_STEREO]), block,
+        )));
+        expect(frame?.kind).toBe('samples');
+        if (frame?.kind !== 'samples') throw new Error('ADPCM did not decode');
+        expect(frame.samples.length).toBe(10);
+        expect([...frame.samples].every((sample) => Number.isFinite(sample) && sample >= -1 && sample < 1)).toBe(true);
+        expect([...frame.samples.slice(0, 2)]).toEqual([predictor / 32768, predictor / 32768]);
+      }
+    },
+  );
+});

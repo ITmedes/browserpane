@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { SessionSurfaceRuntime } from '../session-surface-runtime.js';
 import { installCanvasGetContextMock } from './canvas-test-helpers.js';
 
@@ -32,18 +32,18 @@ function createTileCompositor() {
 }
 
 describe('SessionSurfaceRuntime', () => {
-  let observe: ReturnType<typeof vi.fn>;
-  let disconnect: ReturnType<typeof vi.fn>;
+  let observe: Mock<ResizeObserver['observe']>;
+  let disconnect: Mock<ResizeObserver['disconnect']>;
   let canvasGetContextSpy: ReturnType<typeof installCanvasGetContextMock>;
 
   beforeEach(() => {
     observe = vi.fn();
     disconnect = vi.fn();
     canvasGetContextSpy = installCanvasGetContextMock();
-    (globalThis as any).ResizeObserver = vi.fn(() => ({
+    (globalThis as any).ResizeObserver = vi.fn(function () { return {
       observe,
       disconnect,
-    }));
+    }; });
     (globalThis as any).requestAnimationFrame = vi.fn(() => 1);
   });
 

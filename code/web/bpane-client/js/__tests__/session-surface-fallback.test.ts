@@ -8,7 +8,7 @@ describe('SessionSurfaceRuntime drawable fallback', () => {
 
   beforeEach(() => {
     contextSpy = installCanvasGetContextMock();
-    vi.stubGlobal('ResizeObserver', vi.fn(() => observer));
+    vi.stubGlobal('ResizeObserver', vi.fn(function () { return observer; }));
     observer.observe.mockClear();
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });

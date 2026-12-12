@@ -290,3 +290,22 @@ fn profile_archive_with_raw_path(path: &[u8]) -> Vec<u8> {
     let encoder = builder.into_inner().unwrap();
     encoder.finish().unwrap()
 }
+
+#[test]
+fn rejects_invalid_utf8_outer_entry_names() {
+    let mut archive = build_browser_context_export_archive(&test_manifest(false), None).unwrap();
+    // Mark both headers as UTF-8, then corrupt the name without changing data/CRC.
+    let local = archive
+        .windows(4)
+        .position(|bytes| bytes == b"PK\x03\x04")
+        .unwrap();
+    let central = archive
+        .windows(4)
+        .position(|bytes| bytes == b"PK\x01\x02")
+        .unwrap();
+    archive[local + 7] |= 0x08;
+    archive[central + 9] |= 0x08;
+    archive[local + 30] = 0xff;
+    archive[central + 46] = 0xff;
+    assert!(parse_browser_context_import_archive(&archive, test_limits()).is_err());
+}

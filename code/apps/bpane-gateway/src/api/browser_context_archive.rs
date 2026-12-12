@@ -228,13 +228,15 @@ fn validate_outer_archive_entries<R: Read + io::Seek>(
                 "failed to read browser context archive entry: {error}"
             ))
         })?;
+        let name = file.name().map_err(|_| {
+            invalid("browser context import archive contains an invalid entry name")
+        })?;
         if file.is_dir() {
             return Err(invalid(format!(
-                "browser context import archive contains unsupported directory entry {}",
-                file.name()
+                "browser context import archive contains unsupported directory entry {name}"
             )));
         }
-        match file.name() {
+        match name.as_ref() {
             BROWSER_CONTEXT_EXPORT_MANIFEST_PATH => manifest_count += 1,
             BROWSER_CONTEXT_PROFILE_ARCHIVE_PATH => profile_count += 1,
             other => {

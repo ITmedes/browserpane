@@ -340,7 +340,7 @@ async fn materializes_git_source_archive_from_local_repository() {
 
     let mut zip = ZipArchive::new(Cursor::new(archive.bytes)).unwrap();
     let names = (0..zip.len())
-        .map(|index| zip.by_index(index).unwrap().name().to_string())
+        .map(|index| zip.by_index(index).unwrap().name().unwrap().into_owned())
         .collect::<Vec<_>>();
     assert!(names.contains(&"workflows/smoke/export.ts".to_string()));
     assert!(names.contains(&"workflows/notes.txt".to_string()));

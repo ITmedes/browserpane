@@ -88,7 +88,6 @@
       : loadState.definition.latest_version ?? loadState.versions[0]?.version ?? '';
     if (selectedVersion !== nextVersion) {
       selectedVersion = nextVersion;
-      return;
     }
     if (nextVersion && notifiedVersion !== nextVersion) {
       notifiedVersion = nextVersion;

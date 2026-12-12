@@ -45,8 +45,8 @@ fi
 
 docker run --rm --platform linux/amd64 "$image" sh -lc '
   set -eu
-  test "$(rustc --version | cut -d" " -f2)" = "1.93.1"
-  test "$(cargo --version | cut -d" " -f2)" = "1.93.1"
+  test "$(rustc --version | cut -d" " -f2)" = "1.94.1"
+  test "$(cargo --version | cut -d" " -f2)" = "1.94.1"
   command -v cc >/dev/null
   command -v cmake >/dev/null
   command -v pkg-config >/dev/null
