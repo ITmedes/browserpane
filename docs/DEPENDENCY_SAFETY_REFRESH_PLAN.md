@@ -69,3 +69,15 @@ repository-scoped thebackplane session and dispatch exact-head Compose.
   PostgreSQL 16 instance, exercising real migrations and repeated store access.
   The temporary database/network were removed after validation.
 - Exact-head hosted Compose qualification is tracked in PR #290.
+
+## Hosted Node follow-up
+
+Validation run 48933360908 passes dependency safety, Rust and the other Node
+packages, but the client batch-order test assumes a zero-delay timer also drains
+MessageChannel tasks. CI observed the timer first. Wait for the expected decode
+and ACK events explicitly, preserving the exact event-order assertions, and
+exercise both MessageChannel and the timer fallback. Validate the complete client
+CI stage sequence, then confirm the hosted Node job on the new PR head.
+
+The full client CI sequence passes locally on Node 22.23.2: clean install,
+typecheck, 996 tests, coverage (87.61% branches) and production build.

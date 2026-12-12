@@ -130,8 +130,9 @@ describe('TileCompositor decoding ahead', () => {
     return { compositor, ctx, decode, tasks };
   }
 
-  it('acknowledges a batch before any tile of the next batch is decoded', async () => {
-    // The real task scheduler: one read's worth of commands is parsed synchronously.
+  it.each(['MessageChannel', 'timer fallback'])('acknowledges a batch before decoding the next batch with %s', async (scheduler) => {
+    if (scheduler === 'timer fallback') vi.stubGlobal('MessageChannel', undefined);
+    // Keep the real scheduler: timer and MessageChannel task order is unspecified.
     const { compositor, decode } = setup({ schedule: createTaskScheduler() } as ReturnType<typeof manualScheduler>);
     const events: string[] = [];
     decode.mockImplementation((data) => { events.push(`decode ${data[15]}`); return QoiTileRenderer.prototype.decode.call(null, data); });
@@ -139,18 +140,16 @@ describe('TileCompositor decoding ahead', () => {
     compositor.processCommand({ type: 'grid-config', config: grid });
     compositor.processCommand({ type: 'gpu-begin', epoch: 3n, frameSeq: 1 });
     compositor.processCommand({ type: 'qoi', col: 0, row: 0, hash: 11n, data: qoiPixel(1, 0, 0) });
-    await settle(); // an earlier read: decoded ahead in its own task
-    expect(events).toEqual(['decode 1']);
+    // Wait for this read's decode, rather than assuming a timer drains message tasks.
+    await vi.waitFor(() => expect(events).toEqual(['decode 1']));
     compositor.processCommand({ type: 'qoi', col: 1, row: 0, hash: 12n, data: qoiPixel(2, 0, 0) });
     compositor.processCommand({ type: 'batch-end', frameSeq: 1 });
     compositor.processCommand({ type: 'gpu-begin', epoch: 3n, frameSeq: 2 });
     compositor.processCommand({ type: 'qoi', col: 2, row: 0, hash: 13n, data: qoiPixel(3, 0, 0) });
-    await settle();
     // Tile 2 arrived with its BatchEnd, so the batch decoded it; tile 3 waited for the ACK.
-    expect(events).toEqual(['decode 1', 'decode 2', 'ack 1', 'decode 3']);
+    await vi.waitFor(() => expect(events).toEqual(['decode 1', 'decode 2', 'ack 1', 'decode 3']));
     compositor.processCommand({ type: 'batch-end', frameSeq: 2 });
-    await settle();
-    expect(events).toEqual(['decode 1', 'decode 2', 'ack 1', 'decode 3', 'ack 2']);
+    await vi.waitFor(() => expect(events).toEqual(['decode 1', 'decode 2', 'ack 1', 'decode 3', 'ack 2']));
     expect(compositor.stats.qoiDecodes).toBe(3);
   });
 
